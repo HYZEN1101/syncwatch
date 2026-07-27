@@ -8,7 +8,7 @@ export function VoiceBar({ micActive, muted, status, toggleMute, joinVoice }) {
   const labelColor = isMuted ? 'var(--color-error)' : isOff ? 'var(--color-outline)' : 'var(--color-primary)';
 
   return (
-    <div style={{
+    <div id="tour-voice-bar" style={{
       display:'flex', alignItems:'center', gap:10,
       padding:'10px 14px',
       borderBottom:'1px solid rgba(222,191,194,0.18)',

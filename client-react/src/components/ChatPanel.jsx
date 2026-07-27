@@ -38,7 +38,7 @@ export function ChatPanel({ messages, sendMessage, onReact, whimsyEnabled }) {
   }
 
   return (
-    <div style={{ display:'flex', flexDirection:'column', flex:1, overflow:'hidden', minHeight:0 }}>
+    <div id="tour-chat-panel" style={{ display:'flex', flexDirection:'column', flex:1, overflow:'hidden', minHeight:0 }}>
 
       {/* Message log */}
       <div ref={logRef} style={{ flex:1, overflowY:'auto', padding:'10px 12px', display:'flex', flexDirection:'column', gap:8, minHeight:0 }}>

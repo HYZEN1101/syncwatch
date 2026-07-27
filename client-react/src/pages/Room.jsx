@@ -5,6 +5,7 @@ import { VoiceBar  } from '../components/VoiceBar';
 import { PeerList  } from '../components/PeerList';
 import { Player    } from '../components/Player';
 import { ThemeSwitcher } from '../components/ThemeSwitcher';
+import { HelpTour } from '../components/HelpTour';
 import { FloatingReactions } from '../components/FloatingReactions';
 import { ConfettiLayer } from '../components/ConfettiLayer';
 import { AmbientParticles } from '../components/AmbientParticles';
@@ -101,6 +102,9 @@ export function Room({ ws, onLeave }) {
   const [currentStreamUrl, setCurrentStreamUrl] = useState(null);
   const [loadFailed, setLoadFailed] = useState(false);
   const [connLost,      setConnLost]      = useState(false);
+  // Same manual-trigger pattern as Lobby.jsx's tour — no auto-show on
+  // first visit, no persisted "seen" state, just the help icon button.
+  const [showTour, setShowTour] = useState(false);
   // Custom fullscreen (CSS-driven, not the native Fullscreen API — see the
   // comment at the fullscreen toggle button below for why).
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -522,7 +526,7 @@ export function Room({ ws, onLeave }) {
           <span className="font-logo" style={{ fontSize:16, color:'var(--color-primary)', letterSpacing:'-0.01em' }}>
             SyncWatch
           </span>
-          <div className="font-room-name" style={{
+          <div id="tour-room-code" className="font-room-name" style={{
             fontSize:11, padding:'3px 10px',
             background:'var(--color-primary-fixed)', color:'var(--color-on-primary-fixed)',
             borderRadius:6, letterSpacing:'0.07em',
@@ -531,7 +535,7 @@ export function Room({ ws, onLeave }) {
             <span className="material-symbols-outlined" style={{ fontSize:13 }}>movie</span>
             {code}
           </div>
-          <button onClick={onLeave}
+          <button id="tour-leave-btn" onClick={onLeave}
             style={{ fontSize:12, fontWeight:600, padding:'5px 12px', background:'rgba(186,26,26,0.07)', color:'var(--color-error)', border:'1px solid rgba(186,26,26,0.18)', borderRadius:20, cursor:'pointer', transition:'all 0.2s' }}
             onMouseEnter={e => e.currentTarget.style.background='rgba(186,26,26,0.13)'}
             onMouseLeave={e => e.currentTarget.style.background='rgba(186,26,26,0.07)'}
@@ -539,6 +543,16 @@ export function Room({ ws, onLeave }) {
         </div>
 
         <div style={{ display:'flex', alignItems:'center', gap:8 }}>
+          {/* "Show me around" — same purpose and pattern as Lobby.jsx's
+              help button, just covering the in-room controls instead of
+              the join/create flow. Manual trigger only, no auto-show. */}
+          <button onClick={() => setShowTour(true)} title="Show me around"
+            style={{ background:'none', border:'none', cursor:'pointer', color:'var(--color-on-surface-variant)', display:'flex', padding:5, borderRadius:'50%', transition:'all 0.15s' }}
+            onMouseEnter={e=>{e.currentTarget.style.background='rgba(167,46,74,0.08)';e.currentTarget.style.color='var(--color-primary)';}}
+            onMouseLeave={e=>{e.currentTarget.style.background='none';e.currentTarget.style.color='var(--color-on-surface-variant)';}}
+          >
+            <span className="material-symbols-outlined" style={{ fontSize:18 }}>help</span>
+          </button>
           {/* Phase 4: on Electron, the WebContentsView composites above
               regular page content within its bounds — an overlay positioned
               on top of the video (the version further below) would render
@@ -548,14 +562,14 @@ export function Room({ ws, onLeave }) {
               issue (no native view involved) and keeps the original
               on-video placement, so this is deliberately Electron-only. */}
           {sync.isElectron && (
-            <div style={{ fontSize:11, fontWeight:500, padding:'4px 10px', borderRadius:9999, background:'rgba(0,0,0,0.06)', color:'var(--color-on-surface-variant, #555)', display:'flex', alignItems:'center', gap:6 }}>
+            <div id="tour-conn-status" style={{ fontSize:11, fontWeight:500, padding:'4px 10px', borderRadius:9999, background:'rgba(0,0,0,0.06)', color:'var(--color-on-surface-variant, #555)', display:'flex', alignItems:'center', gap:6 }}>
               {sync.status}
             </div>
           )}
           {/* Whimsy Mode toggle — purely cosmetic, never touches playback
               sync. See useWhimsy.js for how enabled/disabled also gates
               whether this client sends OR receives reactions/confetti. */}
-          <button onClick={whimsy.toggle} title={whimsy.enabled ? 'Turn off Whimsy Mode' : 'Turn on Whimsy Mode'}
+          <button id="tour-whimsy-btn" onClick={whimsy.toggle} title={whimsy.enabled ? 'Turn off Whimsy Mode' : 'Turn on Whimsy Mode'}
             style={{
               display:'flex', alignItems:'center', gap:5, padding:'5px 10px', borderRadius:20,
               border: whimsy.enabled ? '1px solid rgba(167,46,74,0.35)' : '1px solid rgba(167,46,74,0.15)',
@@ -567,7 +581,7 @@ export function Room({ ws, onLeave }) {
             Whimsy
           </button>
           {isHost && whimsy.enabled && (
-            <button onClick={whimsy.triggerConfetti} title="Celebrate!"
+            <button id="tour-celebrate-btn" onClick={whimsy.triggerConfetti} title="Celebrate!"
               style={{ background:'none', border:'none', cursor:'pointer', display:'flex', padding:5, borderRadius:'50%', color:'var(--color-on-surface-variant)', transition:'all 0.15s' }}
               onMouseEnter={e=>{e.currentTarget.style.background='rgba(167,46,74,0.08)';e.currentTarget.style.color='var(--color-primary)';}}
               onMouseLeave={e=>{e.currentTarget.style.background='none';e.currentTarget.style.color='var(--color-on-surface-variant)';}}
@@ -577,7 +591,9 @@ export function Room({ ws, onLeave }) {
           )}
           {/* Rightmost item in the bar, per request. anchorSafe keeps its
               dropdown from opening over the video (see bug #4 fix). */}
-          <ThemeSwitcher anchorSafe />
+          <div id="tour-theme-switcher">
+            <ThemeSwitcher anchorSafe />
+          </div>
         </div>
       </header>
 
@@ -653,7 +669,7 @@ export function Room({ ws, onLeave }) {
 
       {/* ── URL bar (host only) ─────────────────────────────────────────────── */}
       {isHost && (
-        <div style={{
+        <div id="tour-url-bar" style={{
           display:'flex', gap:10, padding:'9px 14px', flexShrink:0, position:'relative', zIndex:10,
           background:'var(--color-surface-container-lowest)',
           borderBottom:'1px solid rgba(222,191,194,0.25)',
@@ -732,7 +748,7 @@ export function Room({ ws, onLeave }) {
 
           {/* Controls */}
           <div style={{ display:'flex', alignItems:'center', justifyContent:'space-between', padding:'9px 14px', flexShrink:0, background:'var(--color-surface-container-lowest)', borderTop:'1px solid rgba(222,191,194,0.2)', gap:8 }}>
-            <div style={{ display:'flex', gap:2 }}>
+            <div id="tour-play-pause" style={{ display:'flex', gap:2 }}>
               <button onClick={sync.isPlaying ? sync.sendPause : sync.sendPlay} title={sync.isPlaying ? 'Pause (Space)' : 'Play (Space)'}
                 className={whimsy.enabled ? 'whimsy-rainbow' : ''}
                 style={{ background:'none', border:'none', cursor:'pointer', padding:4, borderRadius:'50%', color:'var(--color-primary)', display:'flex', transition:'transform 0.15s' }}
@@ -740,7 +756,7 @@ export function Room({ ws, onLeave }) {
                 onMouseLeave={e=>e.currentTarget.style.transform='scale(1)'}
               ><span className="material-symbols-outlined" style={{fontSize:34}}>{sync.isPlaying ? 'pause_circle' : 'play_circle'}</span></button>
             </div>
-            <div style={{ display:'flex', gap:4 }}>
+            <div id="tour-seek-buttons" style={{ display:'flex', gap:4 }}>
               {[{icon:'replay_30',d:-30,l:'-30s'},{icon:'replay_10',d:-10,l:'-10s'},{icon:'forward_10',d:+10,l:'+10s'},{icon:'forward_30',d:+30,l:'+30s'}].map(({icon,d,l})=>(
                 <button key={icon} onClick={()=>sync.sendSeek(d)} title={l}
                   className={whimsy.enabled ? 'whimsy-rainbow' : ''}
@@ -774,7 +790,7 @@ export function Room({ ws, onLeave }) {
                   (see the player column's style above), which Player.jsx's
                   existing bounds-tracking loop picks up and reports to the
                   native view automatically — no separate fix needed there. */}
-              <button title={isFullscreen ? 'Exit fullscreen (Esc)' : 'Fullscreen'} onClick={() => setIsFullscreen(f => !f)}
+              <button id="tour-fullscreen-btn" title={isFullscreen ? 'Exit fullscreen (Esc)' : 'Fullscreen'} onClick={() => setIsFullscreen(f => !f)}
                 className={whimsy.enabled ? 'whimsy-rainbow' : ''}
                 style={{ background:'none', border:'none', cursor:'pointer', color:'var(--color-on-surface-variant)', display:'flex', padding:4, borderRadius:6, transition:'all 0.15s' }}
                 onMouseEnter={e=>{e.currentTarget.style.background='rgba(167,46,74,0.07)';e.currentTarget.style.color='var(--color-primary)';}}
@@ -793,6 +809,85 @@ export function Room({ ws, onLeave }) {
           <ChatPanel messages={chat.messages} sendMessage={chat.sendMessage} onReact={whimsy.sendReaction} whimsyEnabled={whimsy.enabled} />
         </aside>
       </div>
+
+      {showTour && (
+        <HelpTour steps={tourSteps} onClose={() => setShowTour(false)} />
+      )}
     </div>
   );
 }
+
+// Same "targets that aren't currently in the DOM are skipped automatically"
+// behavior as Lobby.jsx's tourSteps — matters a lot here, since several of
+// these ids only render conditionally: #tour-conn-status is Electron-only,
+// #tour-celebrate-btn only shows once Whimsy Mode is on, #tour-url-bar only
+// shows for the host. Order follows the header left-to-right, then top to
+// bottom through the player controls, then the sidebar — the same order a
+// person's eyes would naturally travel.
+const tourSteps = [
+  {
+    selector: '#tour-room-code',
+    title: 'Room code',
+    text: 'Share this with friends so they can join — either on the same Wi-Fi or over the internet tunnel, from the Lobby.',
+  },
+  {
+    selector: '#tour-leave-btn',
+    title: 'Leave',
+    text: 'Leaves the room and takes you back to the Lobby.',
+  },
+  {
+    selector: '#tour-conn-status',
+    title: 'Connection status',
+    text: 'Shows the current sync/tunnel connection state.',
+  },
+  {
+    selector: '#tour-whimsy-btn',
+    title: 'Whimsy Mode',
+    text: 'A purely cosmetic on/off toggle — floating reactions, confetti, ambient effects, and rainbow-cycling buttons. Never affects playback sync.',
+  },
+  {
+    selector: '#tour-celebrate-btn',
+    title: 'Celebrate',
+    text: 'Drops confetti for everyone in the room. Only shows up once Whimsy Mode is on.',
+  },
+  {
+    selector: '#tour-theme-switcher',
+    title: 'Theme',
+    text: 'Use the arrows to cycle through themes, or click the name to jump straight to one from the list.',
+  },
+  {
+    selector: '#tour-url-bar',
+    title: 'Load a video',
+    text: 'Paste a streaming site\'s embed URL here and hit Load — it starts playing for everyone in the room, in sync.',
+  },
+  {
+    selector: '#tour-play-pause',
+    title: 'Play / Pause',
+    text: 'Synced for everyone watching — also works with the Space key.',
+  },
+  {
+    selector: '#tour-seek-buttons',
+    title: 'Seek',
+    text: 'Jump backward or forward — also synced for everyone. The arrow keys do ±10s, Shift+arrow does ±30s.',
+  },
+  {
+    selector: '#tour-fullscreen-btn',
+    title: 'Fullscreen',
+    text: 'Expands the player to fill the whole window. Esc exits.',
+  },
+  {
+    selector: '#tour-peer-list',
+    title: 'Viewers',
+    text: 'Everyone currently in the room — the host is marked, and the green dot means they\'re connected.',
+  },
+  {
+    selector: '#tour-voice-bar',
+    title: 'Voice chat',
+    text: 'Join voice chat with everyone in the room.',
+  },
+  {
+    selector: '#tour-chat-panel',
+    title: 'Chat & reactions',
+    text: 'Send messages, or tap an emoji for a quick reaction everyone can see. If Whimsy Mode is on, reactions get a little floating flourish too.',
+  },
+];

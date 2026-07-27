@@ -49,7 +49,7 @@ export function PeerList({ ws, code, role, myId, initialPeers = [] }) {
   const total = peers.length + 1;
 
   return (
-    <div style={{ padding:'14px 14px 12px', borderBottom:'1px solid rgba(222,191,194,0.2)', flexShrink:0 }}>
+    <div id="tour-peer-list" style={{ padding:'14px 14px 12px', borderBottom:'1px solid rgba(222,191,194,0.2)', flexShrink:0 }}>
       <div style={{ display:'flex', alignItems:'center', justifyContent:'space-between', marginBottom:12 }}>
         <h3 style={{ margin:0, fontSize:13, fontWeight:700, color:'var(--color-on-surface-variant)', display:'flex', alignItems:'center', gap:6, letterSpacing:'0.02em' }}>
           <span className="material-symbols-outlined" style={{ fontSize:16 }}>group</span>
