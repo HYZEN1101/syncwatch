@@ -693,17 +693,27 @@ button { font-family: var(--font-sans); font-weight: 500; }
 /* Theme dropdown — opens with a smooth downward reveal instead of just
    popping into existence. transform-origin at the top so it visually
    unfurls from the button it's attached to, rather than scaling from its
-   center. */
+   center. Closing plays the reverse ("rolling up") — the component keeps
+   the dropdown mounted for this animation's duration before actually
+   removing it (see ThemeSwitcher.jsx's CLOSE_MS/requestClose), since
+   React unmounting it immediately would skip this entirely. */
 .theme-dropdown-anim {
   animation: theme-dropdown-open 0.16s ease-out;
   transform-origin: top center;
+}
+.theme-dropdown-anim.closing {
+  animation: theme-dropdown-close 0.16s ease-in forwards;
 }
 @keyframes theme-dropdown-open {
   from { opacity: 0; transform: translateY(-6px) scaleY(0.92); }
   to   { opacity: 1; transform: translateY(0) scaleY(1); }
 }
+@keyframes theme-dropdown-close {
+  from { opacity: 1; transform: translateY(0) scaleY(1); }
+  to   { opacity: 0; transform: translateY(-6px) scaleY(0.92); }
+}
 @media (prefers-reduced-motion: reduce) {
-  .theme-dropdown-anim { animation: none; }
+  .theme-dropdown-anim, .theme-dropdown-anim.closing { animation: none; }
 }
 
 /* Random whimsical tidbits (fireworks/flowers/plushies/candy/food) that

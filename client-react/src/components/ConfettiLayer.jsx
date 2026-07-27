@@ -48,6 +48,16 @@ function makeBatch(count, idStart, bounds) {
   });
 }
 
+// Hard ceiling on concurrently-rendered pieces, independent of the
+// per-trigger cooldown in useWhimsy.js — that cooldown limits how OFTEN a
+// new batch can start, but several back-to-back batches can still overlap
+// while earlier ones are still falling. This is the actual backstop on DOM
+// node count (each piece is its own animated <span>, and letting that grow
+// unbounded was the confirmed cause of the reported spam-lag). Trims the
+// OLDEST pieces first on overflow — they're the closest to finishing/fading
+// anyway, so dropping them early is the least visually noticeable cut.
+const MAX_CONCURRENT_PIECES = 480;
+
 // Triggered by `confettiKey` changing (any increment, not the value itself)
 // — on join, a host "celebrate" click (which can be spammed — see above
 // for why that now works correctly), or a peer's own celebrate broadcast.
@@ -67,8 +77,15 @@ export function ConfettiLayer({ confettiKey, bounds }) {
 
     // Append rather than replace — a second (or third, or tenth) rapid
     // trigger adds its own independent batch on top of whatever's already
-    // falling, instead of interrupting it.
-    setPieces(prev => [...prev, ...batch]);
+    // falling, instead of interrupting it. Capped at MAX_CONCURRENT_PIECES
+    // total, trimming the oldest first, so overlapping batches can't grow
+    // the DOM node count without bound.
+    setPieces(prev => {
+      const merged = [...prev, ...batch];
+      return merged.length > MAX_CONCURRENT_PIECES
+        ? merged.slice(merged.length - MAX_CONCURRENT_PIECES)
+        : merged;
+    });
 
     const batchIds = new Set(batch.map(p => p.id));
     const longest = Math.max(...batch.map(p => p.delay + p.duration));

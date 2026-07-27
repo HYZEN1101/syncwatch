@@ -1,6 +1,8 @@
 import { useState, useRef, useEffect } from 'react';
 import { THEMES, getInitialTheme, applyTheme, cycleTheme } from '../theme';
 
+const CLOSE_MS = 160; // must match .theme-dropdown-anim.closing's animation-duration in index.css
+
 // anchorSafe: when true, the dropdown right-aligns under the button instead
 // of centering under it. Centering can drift the dropdown's left edge out
 // past the button — fine most places, but Room.jsx's switcher sits directly
@@ -16,6 +18,13 @@ import { THEMES, getInitialTheme, applyTheme, cycleTheme } from '../theme';
 export function ThemeSwitcher({ anchorSafe = false }) {
   const [themeId, setThemeId] = useState(() => getInitialTheme());
   const [open, setOpen] = useState(false);
+  // The dropdown needs to stay mounted for CLOSE_MS after `open` goes false
+  // so its closing animation can actually play — React unmounting it
+  // immediately (the old `{open && <div>}` pattern) meant "closed" always
+  // just vanished instantly, no matter what CSS was attached to it.
+  const [mounted, setMounted] = useState(false);
+  const [closing, setClosing] = useState(false);
+  const closeTimerRef = useRef(null);
   const wrapRef = useRef(null);
 
   // Re-applies on mount so the DOM is guaranteed to match this component's
@@ -23,12 +32,27 @@ export function ThemeSwitcher({ anchorSafe = false }) {
   // mounts its own ThemeSwitcher instance rather than sharing one.
   useEffect(() => { applyTheme(themeId); }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
+  useEffect(() => () => clearTimeout(closeTimerRef.current), []);
+
+  function requestOpen() {
+    clearTimeout(closeTimerRef.current);
+    setClosing(false);
+    setMounted(true);
+    setOpen(true);
+  }
+  function requestClose() {
+    setOpen(false);
+    setClosing(true);
+    clearTimeout(closeTimerRef.current);
+    closeTimerRef.current = setTimeout(() => { setMounted(false); setClosing(false); }, CLOSE_MS);
+  }
+
   useEffect(() => {
     if (!open) return;
     function onDocClick(e) {
-      if (wrapRef.current && !wrapRef.current.contains(e.target)) setOpen(false);
+      if (wrapRef.current && !wrapRef.current.contains(e.target)) requestClose();
     }
-    function onKey(e) { if (e.key === 'Escape') setOpen(false); }
+    function onKey(e) { if (e.key === 'Escape') requestClose(); }
     document.addEventListener('mousedown', onDocClick);
     document.addEventListener('keydown', onKey);
     return () => {
@@ -45,7 +69,7 @@ export function ThemeSwitcher({ anchorSafe = false }) {
   function select(id) {
     setThemeId(id);
     applyTheme(id);
-    setOpen(false);
+    requestClose();
   }
 
   const current = THEMES.find(t => t.id === themeId) || THEMES[0];
@@ -63,7 +87,7 @@ export function ThemeSwitcher({ anchorSafe = false }) {
         <span className="material-symbols-outlined" style={{ fontSize: 16 }}>chevron_left</span>
       </button>
 
-      <button onClick={() => setOpen(o => !o)} title="Choose a theme" className="font-button"
+      <button onClick={() => (open ? requestClose() : requestOpen())} title="Choose a theme" className="font-button"
         style={{
           padding: '4px 12px', borderRadius: 999, border: 'none', cursor: 'pointer',
           background: 'var(--color-primary-fixed)', color: 'var(--color-on-primary-fixed)',
@@ -82,8 +106,8 @@ export function ThemeSwitcher({ anchorSafe = false }) {
         <span className="material-symbols-outlined" style={{ fontSize: 16 }}>chevron_right</span>
       </button>
 
-      {open && (
-        <div className="glass-card theme-dropdown-anim" style={anchorSafe ? {
+      {mounted && (
+        <div className={`glass-card theme-dropdown-anim${closing ? ' closing' : ''}`} style={anchorSafe ? {
           position: 'absolute', top: 'calc(100% + 8px)', right: 0,
           zIndex: 50, borderRadius: 12, padding: 6, minWidth: 168,
           display: 'flex', flexDirection: 'column', gap: 2, maxHeight: 280, overflowY: 'auto',

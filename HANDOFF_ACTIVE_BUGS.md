@@ -1,6 +1,10 @@
 # HANDOFF_ACTIVE_BUGS.md — Current Open Items
 
-> **Update from this session:** Bug #1's fix has now been **written to `electron/main.js`** exactly as specified below (verified with `node --check`, still genuinely untested end-to-end — this sandbox still can't run Electron or reach ngrok). Bug #4's fix has also been implemented (`ThemeSwitcher.jsx` now takes an `anchorSafe` prop; `Room.jsx` passes it, `Lobby.jsx` doesn't — verified with a clean `npm run build`). Both need a real retest on your machine. Everything else below is unchanged.
+> **Update from this session:** Bug #1's fix has now been **written to `electron/main.js`** exactly as specified below (verified with `node --check`, still genuinely untested end-to-end — this sandbox still can't run Electron or reach ngrok). Bug #4's fix has also been implemented (`ThemeSwitcher.jsx` now takes an `anchorSafe` prop; `Room.jsx` passes it, `Lobby.jsx` doesn't — verified with a clean `npm run build`). Both need a real retest on your machine.
+>
+> **New this session (perf, not in the original list):** spamming Whimsy's confetti (mashing Celebrate, or a burst of joins/peer celebrations) noticeably lagged the app. Root cause: no rate-limit on triggering, and `ConfettiLayer.jsx` appends each new 180-piece batch on top of whatever's still falling with no ceiling — rapid triggers stacked into thousands of concurrently-animating DOM nodes. Fixed with a shared 350ms cooldown across all three trigger paths in `useWhimsy.js` (host click, incoming `CONFETTI`, `PEER_JOINED`) plus a hard cap of 480 concurrent pieces in `ConfettiLayer.jsx` (oldest trimmed first on overflow) as a backstop regardless of trigger source. Needs a real retest — mash the Celebrate button and confirm it stays smooth.
+>
+> Everything else below is unchanged.
 
 ## How to use this document
 These are the exact bugs reported from the most recent round of real cross-network testing (host + friend, different networks, via ngrok). Read `HANDOFF_PROJECT_STATE.md` first if you need architecture context. This file is ordered by priority — #1 is the one to fix first, everything else is smaller and mostly independent.

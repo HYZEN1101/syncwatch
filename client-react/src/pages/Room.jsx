@@ -515,7 +515,7 @@ export function Room({ ws, onLeave }) {
       {/* ── Header ─────────────────────────────────────────────────────────── */}
       <header className="app-header" style={{
         height:52, display:'flex', alignItems:'center', justifyContent:'space-between',
-        padding:'0 16px', flexShrink:0, position:'relative', zIndex:10,
+        padding:'0 16px', flexShrink:0, position:'relative', zIndex:30,
         backdropFilter:'blur(16px)',
       }}>
         <div style={{ display:'flex', alignItems:'center', gap:10 }}>
