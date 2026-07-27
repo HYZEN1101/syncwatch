@@ -13,15 +13,40 @@ export function useVoice(ws, code) {
   const [status,    setStatus]    = useState('Click to join voice');
 
   // -- Mic -----------------------------------------------------------------
+  //
+  // Distinguishes WHY getUserMedia failed instead of collapsing everything
+  // into one generic "Mic denied" — this was previously a bare `catch {}`,
+  // which is exactly why the "no mic rn" report (HANDOFF_ACTIVE_BUGS.md #3)
+  // couldn't be diagnosed further: there was no way to tell permission-
+  // denied apart from no-device-found, device-already-in-use, or the API
+  // being unavailable at all. Testable solo — click "Join Voice" in your
+  // own room; no peer needed since this all happens before any signaling.
   async function ensureMic() {
     if (streamRef.current) return true;
+    if (!navigator.mediaDevices?.getUserMedia) {
+      // Would mean the page isn't in a secure context (getUserMedia is
+      // unavailable outside https/localhost) — shouldn't happen here since
+      // the app always loads from http://localhost, but worth a distinct
+      // message rather than falling through to a confusing generic one.
+      setStatus('Mic unavailable (no getUserMedia API)');
+      console.warn('[voice] navigator.mediaDevices.getUserMedia is unavailable in this context');
+      return false;
+    }
     try {
       streamRef.current = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
       setMicActive(true);
       setStatus('Mic active');
       return true;
-    } catch {
-      setStatus('Mic denied');
+    } catch (err) {
+      console.warn('[voice] getUserMedia failed:', err.name, err.message);
+      const messages = {
+        NotAllowedError:     'Mic permission denied — check the app/OS mic permission settings',
+        NotFoundError:       'No microphone found on this device',
+        NotReadableError:    'Mic is in use by another app',
+        OverconstrainedError:'No mic matches the requested settings',
+        SecurityError:       'Mic blocked — insecure context',
+      };
+      setStatus(messages[err.name] || `Mic error: ${err.name || 'unknown'}`);
       return false;
     }
   }
