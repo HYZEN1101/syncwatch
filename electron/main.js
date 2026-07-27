@@ -1,4 +1,4 @@
-const { app, BrowserWindow, shell, dialog, ipcMain, globalShortcut, Menu } = require('electron');
+const { app, BrowserWindow, shell, dialog, ipcMain, globalShortcut, Menu, session } = require('electron');
 const path = require('path');
 const fs   = require('fs');
 const http = require('http');
@@ -244,6 +244,35 @@ app.whenReady().then(async () => {
   // right below it. Removing it entirely rather than trying to re-theme a
   // native OS menu bar (which isn't meaningfully stylable anyway).
   Menu.setApplicationMenu(null);
+
+  // Ngrok's free tier shows a browser-warning interstitial to new visitors.
+  // The documented bypass is a request header (ngrok-skip-browser-warning),
+  // which ngrok's own docs confirm CANNOT be auto-injected server-side for
+  // free accounts, and which a plain browser WebSocket API can't set at all
+  // — but Electron's main process can inject it at the network level, which
+  // is exactly what this does. Scoped to ngrok's domains specifically so it
+  // doesn't affect any other traffic. This must apply to session.defaultSession
+  // (the main window's own session — it has no custom partition), NOT to the
+  // playback view's session ('persist:playback', set up in playback.js for
+  // the ad-blocker) — that's unrelated third-party streaming-site traffic.
+  session.defaultSession.webRequest.onBeforeSendHeaders(
+    {
+      urls: [
+        'http://*.ngrok-free.app/*', 'https://*.ngrok-free.app/*',
+        'ws://*.ngrok-free.app/*',   'wss://*.ngrok-free.app/*',
+        'http://*.ngrok-free.dev/*', 'https://*.ngrok-free.dev/*',
+        'ws://*.ngrok-free.dev/*',   'wss://*.ngrok-free.dev/*',
+        'http://*.ngrok.io/*',       'https://*.ngrok.io/*',
+        'ws://*.ngrok.io/*',         'wss://*.ngrok.io/*',
+        'http://*.ngrok.app/*',      'https://*.ngrok.app/*',
+        'ws://*.ngrok.app/*',        'wss://*.ngrok.app/*',
+      ],
+    },
+    (details, callback) => {
+      details.requestHeaders['ngrok-skip-browser-warning'] = 'true';
+      callback({ requestHeaders: details.requestHeaders });
+    }
+  );
 
   try {
     startServer();

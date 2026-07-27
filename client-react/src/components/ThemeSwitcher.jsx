@@ -1,7 +1,17 @@
 import { useState, useRef, useEffect } from 'react';
 import { THEMES, getInitialTheme, applyTheme, cycleTheme } from '../theme';
 
-export function ThemeSwitcher() {
+// anchorSafe: when true, the dropdown renders fixed within the sidebar's
+// horizontal range (below the header, inset from the window's right edge)
+// instead of centered directly under the bubble button. Room.jsx needs this
+// because the switcher's header position sits directly above the video
+// column — a centered-under-button dropdown extends down into the video's
+// screen area, and the video is an Electron WebContentsView composited
+// ABOVE all regular DOM content, so it would silently render behind it
+// (see HANDOFF_PROJECT_STATE.md's "video is not a normal web element"
+// section). Lobby.jsx has no video/collision risk, so it keeps the simpler
+// default (anchorSafe not passed → centered-under-button).
+export function ThemeSwitcher({ anchorSafe = false }) {
   const [themeId, setThemeId] = useState(() => getInitialTheme());
   const [open, setOpen] = useState(false);
   const wrapRef = useRef(null);
@@ -71,7 +81,15 @@ export function ThemeSwitcher() {
       </button>
 
       {open && (
-        <div className="glass-card" style={{
+        <div className="glass-card" style={anchorSafe ? {
+          // Sidebar-safe: fixed within the sidebar's horizontal range (272px
+          // column, right edge of the window), below the header, instead of
+          // centered under the button — same "stay in the safe zone" pattern
+          // already used for FloatingReactions/WhimsySprites/AmbientParticles.
+          position: 'fixed', top: 62, right: 16,
+          zIndex: 50, borderRadius: 12, padding: 6, minWidth: 168,
+          display: 'flex', flexDirection: 'column', gap: 2, maxHeight: 280, overflowY: 'auto',
+        } : {
           position: 'absolute', top: 'calc(100% + 8px)', left: '50%', transform: 'translateX(-50%)',
           zIndex: 50, borderRadius: 12, padding: 6, minWidth: 168,
           display: 'flex', flexDirection: 'column', gap: 2, maxHeight: 280, overflowY: 'auto',

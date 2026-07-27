@@ -547,7 +547,7 @@ export function Room({ ws, onLeave }) {
               {sync.status}
             </div>
           )}
-          <ThemeSwitcher />
+          <ThemeSwitcher anchorSafe />
           {/* Whimsy Mode toggle — purely cosmetic, never touches playback
               sync. See useWhimsy.js for how enabled/disabled also gates
               whether this client sends OR receives reactions/confetti. */}

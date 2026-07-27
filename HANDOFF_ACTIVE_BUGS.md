@@ -1,0 +1,111 @@
+# HANDOFF_ACTIVE_BUGS.md — Current Open Items
+
+> **Update from this session:** Bug #1's fix has now been **written to `electron/main.js`** exactly as specified below (verified with `node --check`, still genuinely untested end-to-end — this sandbox still can't run Electron or reach ngrok). Bug #4's fix has also been implemented (`ThemeSwitcher.jsx` now takes an `anchorSafe` prop; `Room.jsx` passes it, `Lobby.jsx` doesn't — verified with a clean `npm run build`). Both need a real retest on your machine. Everything else below is unchanged.
+
+## How to use this document
+These are the exact bugs reported from the most recent round of real cross-network testing (host + friend, different networks, via ngrok). Read `HANDOFF_PROJECT_STATE.md` first if you need architecture context. This file is ordered by priority — #1 is the one to fix first, everything else is smaller and mostly independent.
+
+---
+
+## 1. [IMPLEMENTED THIS SESSION, NEEDS REAL RETEST] Electron-to-Electron connection over ngrok fails with "room not found"
+
+### Exact reported symptoms
+- Host: activated the tunnel, saw "connected," *then* created the room, sent the ngrok link (`wss://...ngrok-free.dev`) + room code to a friend on a different network. Confirmed correct order — this is not the old "room created before tunnel" mistake from earlier in the project.
+- Friend: entered both correctly into their own **Electron app** → **"room not found."**
+- Friend then manually visited the *same* ngrok link as `https://` (not `wss://`) in a **regular Chrome browser tab** instead → this loaded the plain web version of SyncWatch (served over HTTP by the same embedded server) → **joined the room successfully and chatted fine.**
+- So: the tunnel and the room both genuinely work. The failure is specific to **app-to-app (Electron-to-Electron) connections that never went through a browser first.**
+
+### Root cause (confirmed via ngrok's own documentation, not just guessed)
+ngrok's free tier shows visitors a browser-warning interstitial page. ngrok's docs state this "does not impact users... accessing ngrok endpoints programmatically" — but the practical evidence here says otherwise for a *fresh, never-visited* connection: the friend's browser only succeeded because visiting `https://` first let them click through the warning once (likely setting a cookie/session marker for that tunnel+device), after which that same browser's internal WebSocket connection went through cleanly. The Electron app's WebSocket connection never visits any HTML page at all — it's a bare `new WebSocket('wss://...')` call from the renderer — so it never gets the chance to clear that gate, and something about ngrok's edge (despite the docs) evidently still blocks it.
+
+The **documented, official bypass** is an HTTP header: `ngrok-skip-browser-warning: true`. Confirmed two important constraints via ngrok's own docs while researching this:
+- **The tunnel/server side cannot auto-inject this header.** ngrok's Traffic Policy docs explicitly state: *"You may not use this action to add the ngrok-skip-browser-warning header to skip the ngrok browser warning on free accounts."* So this cannot be fixed from `electron/main.js`'s `startTunnel()` / the ngrok SDK call at all.
+- **A plain browser's `WebSocket` API cannot set custom headers on the handshake request.** This is a standard, unfixable browser API limitation — so the renderer's own `client-react/src/ws.js` (which just does `new WebSocket(url)`) can never send this header no matter how it's modified.
+
+### The fix — and why it's uniquely possible here
+Electron's **main process** can intercept and modify outgoing request headers at the network level, via `session.webRequest.onBeforeSendHeaders` — a capability no plain browser page has, and it applies to WebSocket upgrade requests too (Electron's `webRequest` filters support `ws://`/`wss://` schemes). This lets us inject the exact header ngrok needs, from the Electron side, without touching ngrok's config or the browser-limited WebSocket API at all.
+
+### Exact code to add (not yet written to disk — confirmed via `grep` before this handoff was written)
+In `electron/main.js`, inside `app.whenReady().then(async () => { ... })`, near where `Menu.setApplicationMenu(null)` already is (early in startup, before any connection could possibly happen):
+
+```js
+const { session } = require('electron'); // add to the top-level destructure if not already imported
+
+// Ngrok's free tier shows a browser-warning interstitial to new visitors.
+// The documented bypass is a request header (ngrok-skip-browser-warning),
+// which ngrok's own docs confirm CANNOT be auto-injected server-side for
+// free accounts, and which a plain browser WebSocket API can't set at all
+// — but Electron's main process can inject it at the network level, which
+// is exactly what this does. Scoped to ngrok's domains specifically so it
+// doesn't affect any other traffic.
+session.defaultSession.webRequest.onBeforeSendHeaders(
+  {
+    urls: [
+      'http://*.ngrok-free.app/*', 'https://*.ngrok-free.app/*',
+      'ws://*.ngrok-free.app/*',   'wss://*.ngrok-free.app/*',
+      'http://*.ngrok-free.dev/*', 'https://*.ngrok-free.dev/*',
+      'ws://*.ngrok-free.dev/*',   'wss://*.ngrok-free.dev/*',
+      'http://*.ngrok.io/*',       'https://*.ngrok.io/*',
+      'ws://*.ngrok.io/*',         'wss://*.ngrok.io/*',
+      'http://*.ngrok.app/*',      'https://*.ngrok.app/*',
+      'ws://*.ngrok.app/*',        'wss://*.ngrok.app/*',
+    ],
+  },
+  (details, callback) => {
+    details.requestHeaders['ngrok-skip-browser-warning'] = 'true';
+    callback({ requestHeaders: details.requestHeaders });
+  }
+);
+```
+
+**Important scoping note:** this must apply to `session.defaultSession` (the main window's own session — it has no custom partition). Do NOT apply this to the playback view's session (`persist:playback`, set up in `electron/playback.js` for the ad-blocker) — that's unrelated traffic to third-party streaming sites, not to the app's own tunnel connection.
+
+### What's confirmed vs. not
+- **Confirmed via ngrok's own documentation:** the header is the correct, official bypass mechanism; the server-side can't auto-add it; a plain browser API can't set it.
+- **Confirmed via Electron's own API docs:** `webRequest.onBeforeSendHeaders` can intercept and modify headers including on `ws`/`wss` scheme requests.
+- **NOT yet confirmed:** that this specific combination actually resolves the reported bug end-to-end. This sandbox cannot run a real Electron GUI or reach ngrok's actual servers, so this fix is well-reasoned from documentation but genuinely untested. Needs a real cross-network retest after implementing.
+
+### How to test after implementing
+1. Add the code above, `npm run electron:pack`, reinstall.
+2. Host: start tunnel, create room, send the link + code to a friend who has **never visited that specific tunnel URL in any browser before** (important — testing with a friend who already clicked through the interstitial once wouldn't prove anything, since their browser already has whatever bypass ngrok granted).
+3. Friend: paste the link straight into their **Electron app's** server-address field, reconnect, join with the room code — should work now without ever needing to open a browser first.
+4. If it still fails: the next thing to check is whether Electron's `webRequest` filter is actually matching ngrok's specific hostname pattern (the free-tier subdomain format has changed before — verify the actual tunnel URL's domain suffix matches one of the patterns above, adjust if ngrok has since changed their domain scheme).
+
+---
+
+## 2. Whimsy Mode reactions/confetti not syncing to the peer ("whimsy is local")
+Reported in the same testing session as bug #1, most likely **the same root cause** — if the underlying cross-network WebSocket connection wasn't actually working end-to-end, `REACTION_BURST`/`CONFETTI` messages (which ride the exact same connection as chat/sync) would never reach the peer either, while still working fine for the person triggering them locally (since local effects fire immediately, before/independent of the network round-trip — see `useWhimsy.js`'s `spawnBurst`/`triggerConfetti`, both fire a local effect *and* send over WS).
+
+**Don't build a separate fix for this without retesting bug #1 first.** If fixing the ngrok header issue resolves the underlying connection, this likely resolves itself too. Only chase this as a separate bug if it's still broken after a friend successfully joins and can chat/sync normally.
+
+---
+
+## 3. Voice chat / mic not working ("no mic rn")
+Reported with no further detail — genuinely just a note, not a diagnosed bug. Needs more specifics before it can be fixed: does joining voice fail silently, does it show an error, does the mic icon never activate, is this WebRTC/ICE connectivity (plausible given it's the same cross-network testing session — WebRTC has its own separate connectivity requirements, typically via STUN/TURN, distinct from the WebSocket signaling layer bug #1 covers), or something else? **Ask for the exact symptom before attempting a fix** — this is exactly the kind of thing that's wasted effort to guess at blindly, per this project's established pattern of real bugs needing real repro details.
+
+---
+
+## 4. [IMPLEMENTED THIS SESSION, NEEDS REAL RETEST] Theme dropdown renders over the video area ("Themes list on top of movie")
+`ThemeSwitcher.jsx`'s dropdown used to open centered directly under its bubble button (`position: 'absolute', top: 'calc(100% + 8px)', left: '50%', transform: 'translateX(-50%)'`), which — since the switcher lives in Room's header, directly above the player — extended the dropdown down into the video's screen area.
+
+**Fix implemented:** `ThemeSwitcher` now takes an `anchorSafe` prop (default `false`). When `true`, the dropdown switches to `position: 'fixed', top: 62, right: 16` — anchored within the sidebar's horizontal range, below the header, matching the same "stay in the safe zone" pattern already used for `FloatingReactions`/`WhimsySprites`/`AmbientParticles`. `Room.jsx` now passes `<ThemeSwitcher anchorSafe />`; `Lobby.jsx`'s usage is untouched, so it keeps the original centered-under-button behavior (no video, no collision risk there). Verified with `npm run build` (clean) — actual on-screen positioning over a real video view still needs a real retest, since this sandbox can't render Electron's WebContentsView.
+
+---
+
+## 5. Voice button color ("Colour of voice wala button if you want")
+Softer/optional ask, not a clear bug — phrased as "if you want" in the original feedback. `VoiceBar.jsx`'s mic button already uses `var(--color-primary)` (flat, already de-gradiented from the earlier gradient-removal pass) with `var(--color-error)` when muted. If there's a specific color problem (clashes with a particular theme, hard to see, etc.), get more specific feedback before changing anything — as given, this doesn't describe an actual defect.
+
+---
+
+## 6. Confetti possibly still falling behind the movie ("Confetti also goes down from behind the movie which doesn't make sense for the aesthetics")
+**Likely already fixed, needs a retest to confirm** — not a fresh bug to chase blindly. The "land at the video's top edge / fall to the bottom of the chat panel" logic (`Room.jsx`'s `confettiBounds` computation + `ConfettiLayer.jsx`'s per-piece `fallDistance`) was built and shipped in this same conversation, and this specific feedback note may predate that fix (testing notes were compiled informally, timing vs. the fix's delivery isn't fully certain). Confirmed the landing-logic code is still present and intact as of this handoff (checked directly). If a retest on the latest build still shows this, treat it as a real regression and dig into whether `sync.frameRef.current` or the sidebar ref might be `null` at the exact moment a burst fires (the fallback in that case is `window.innerHeight`, which would reproduce exactly this symptom — falling all the way down instead of landing on the video).
+
+---
+
+## Suggested order of attack in the next session
+1. ~~Implement and ship the ngrok header fix (#1)~~ — **done this session**, written to `electron/main.js`. **Next step: real cross-network retest** (a friend who's never visited that tunnel URL in a browser before, straight into the Electron app).
+2. Ask the user to retest cross-network play as a whole after #1 — this will likely also resolve or clarify #2.
+3. Ask for specifics on #3 (mic) before touching anything.
+4. ~~Fix #4 (theme dropdown position)~~ — **done this session**, `anchorSafe` prop added. **Next step: retest** — open the theme dropdown in Room while a stream is loaded, confirm it now sits in the sidebar's column instead of over the video.
+5. Confirm #6 (confetti) is actually still broken on the latest build before spending time on it; skip if it turns out already fixed.
+6. Leave #5 alone unless more specific feedback comes in.
