@@ -1,16 +1,18 @@
 import { useState, useRef, useEffect } from 'react';
 import { THEMES, getInitialTheme, applyTheme, cycleTheme } from '../theme';
 
-// anchorSafe: when true, the dropdown renders fixed within the sidebar's
-// horizontal range (below the header, inset from the window's right edge)
-// instead of centered directly under the bubble button. Room.jsx needs this
-// because the switcher's header position sits directly above the video
-// column — a centered-under-button dropdown extends down into the video's
-// screen area, and the video is an Electron WebContentsView composited
-// ABOVE all regular DOM content, so it would silently render behind it
-// (see HANDOFF_PROJECT_STATE.md's "video is not a normal web element"
-// section). Lobby.jsx has no video/collision risk, so it keeps the simpler
-// default (anchorSafe not passed → centered-under-button).
+// anchorSafe: when true, the dropdown right-aligns under the button instead
+// of centering under it. Centering can drift the dropdown's left edge out
+// past the button — fine most places, but Room.jsx's switcher sits directly
+// above the video column, and the video is an Electron WebContentsView
+// composited ABOVE all regular DOM content, so any part of the dropdown
+// that drifted over it would silently render behind it (see
+// HANDOFF_PROJECT_STATE.md's "video is not a normal web element" section).
+// Right-aligning keeps the whole dropdown anchored to the button's own
+// horizontal position and growing away from the video. Still directly
+// attached under the button either way — just a different horizontal
+// anchor, not a detached fixed position. Lobby.jsx has no video/collision
+// risk, so it keeps the simpler default (anchorSafe not passed → centered).
 export function ThemeSwitcher({ anchorSafe = false }) {
   const [themeId, setThemeId] = useState(() => getInitialTheme());
   const [open, setOpen] = useState(false);
@@ -81,12 +83,8 @@ export function ThemeSwitcher({ anchorSafe = false }) {
       </button>
 
       {open && (
-        <div className="glass-card" style={anchorSafe ? {
-          // Sidebar-safe: fixed within the sidebar's horizontal range (272px
-          // column, right edge of the window), below the header, instead of
-          // centered under the button — same "stay in the safe zone" pattern
-          // already used for FloatingReactions/WhimsySprites/AmbientParticles.
-          position: 'fixed', top: 62, right: 16,
+        <div className="glass-card theme-dropdown-anim" style={anchorSafe ? {
+          position: 'absolute', top: 'calc(100% + 8px)', right: 0,
           zIndex: 50, borderRadius: 12, padding: 6, minWidth: 168,
           display: 'flex', flexDirection: 'column', gap: 2, maxHeight: 280, overflowY: 'auto',
         } : {

@@ -531,6 +531,11 @@ export function Room({ ws, onLeave }) {
             <span className="material-symbols-outlined" style={{ fontSize:13 }}>movie</span>
             {code}
           </div>
+          <button onClick={onLeave}
+            style={{ fontSize:12, fontWeight:600, padding:'5px 12px', background:'rgba(186,26,26,0.07)', color:'var(--color-error)', border:'1px solid rgba(186,26,26,0.18)', borderRadius:20, cursor:'pointer', transition:'all 0.2s' }}
+            onMouseEnter={e => e.currentTarget.style.background='rgba(186,26,26,0.13)'}
+            onMouseLeave={e => e.currentTarget.style.background='rgba(186,26,26,0.07)'}
+          >Leave</button>
         </div>
 
         <div style={{ display:'flex', alignItems:'center', gap:8 }}>
@@ -547,7 +552,6 @@ export function Room({ ws, onLeave }) {
               {sync.status}
             </div>
           )}
-          <ThemeSwitcher anchorSafe />
           {/* Whimsy Mode toggle — purely cosmetic, never touches playback
               sync. See useWhimsy.js for how enabled/disabled also gates
               whether this client sends OR receives reactions/confetti. */}
@@ -571,11 +575,9 @@ export function Room({ ws, onLeave }) {
               <span className="material-symbols-outlined" style={{ fontSize:18 }}>celebration</span>
             </button>
           )}
-          <button onClick={onLeave}
-            style={{ fontSize:12, fontWeight:600, padding:'5px 12px', background:'rgba(186,26,26,0.07)', color:'var(--color-error)', border:'1px solid rgba(186,26,26,0.18)', borderRadius:20, cursor:'pointer', transition:'all 0.2s' }}
-            onMouseEnter={e => e.currentTarget.style.background='rgba(186,26,26,0.13)'}
-            onMouseLeave={e => e.currentTarget.style.background='rgba(186,26,26,0.07)'}
-          >Leave</button>
+          {/* Rightmost item in the bar, per request. anchorSafe keeps its
+              dropdown from opening over the video (see bug #4 fix). */}
+          <ThemeSwitcher anchorSafe />
         </div>
       </header>
 
@@ -658,7 +660,7 @@ export function Room({ ws, onLeave }) {
         }}>
           <div style={{ flex:1, position:'relative' }}>
             <span className="material-symbols-outlined" style={{ position:'absolute', left:11, top:'50%', transform:'translateY(-50%)', color:'var(--color-outline)', fontSize:17, pointerEvents:'none' }}>link</span>
-            <input ref={streamUrlRef} className="sw-input"
+            <input ref={streamUrlRef} className={`sw-input${whimsy.enabled ? ' whimsy-rainbow' : ''}`}
               placeholder="Paste embed URL — e.g. https://vidsrc.to/embed/movie/tt0111161"
               style={{ paddingLeft:35, fontSize:13 }}
               onKeyDown={e => e.key === 'Enter' && loadStream()} />

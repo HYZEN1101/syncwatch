@@ -690,6 +690,22 @@ button { font-family: var(--font-sans); font-weight: 500; }
   .whimsy-rainbow { animation: none; filter: none; }
 }
 
+/* Theme dropdown — opens with a smooth downward reveal instead of just
+   popping into existence. transform-origin at the top so it visually
+   unfurls from the button it's attached to, rather than scaling from its
+   center. */
+.theme-dropdown-anim {
+  animation: theme-dropdown-open 0.16s ease-out;
+  transform-origin: top center;
+}
+@keyframes theme-dropdown-open {
+  from { opacity: 0; transform: translateY(-6px) scaleY(0.92); }
+  to   { opacity: 1; transform: translateY(0) scaleY(1); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .theme-dropdown-anim { animation: none; }
+}
+
 /* Random whimsical tidbits (fireworks/flowers/plushies/candy/food) that
    fade in, hold briefly, then fade back out. */
 .whimsy-sprite {

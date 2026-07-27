@@ -97,6 +97,7 @@ export function ChatPanel({ messages, sendMessage, onReact, whimsyEnabled }) {
             onChange={e => setInput(e.target.value)}
             onKeyDown={e => { if (e.key==='Enter' && !e.shiftKey) { e.preventDefault(); submit(); } }}
             placeholder="Type a message…"
+            className={whimsyEnabled ? 'whimsy-rainbow' : ''}
             style={{
               flex:1, border:'1.5px solid var(--color-outline-variant)',
               borderRadius:22, padding:'9px 14px',
