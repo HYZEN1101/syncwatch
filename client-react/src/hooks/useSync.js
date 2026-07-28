@@ -232,12 +232,27 @@ export function useSync(ws, code, role, onStreamLoaded) {
   // the only thing that can detect buffering or a silently-blocked
   // autoplay — neither was previously visible to the app at all.
   //
-  // Deliberately does NOT re-broadcast any of this over the WebSocket
-  // (VIDEO_STATE stays exactly as it was, per the Option A decision in
-  // HANDOFF_PHASE_3.md) — this only corrects this client's OWN local
-  // tracking and status display. Re-broadcasting native events would risk
-  // feedback loops (everyone's own video firing events back at the room)
-  // for a problem that doesn't need solving yet.
+  // Phase 3 originally built this to correct this client's OWN local
+  // tracking only (buffering/playConfirmed/drift), deliberately NOT
+  // re-broadcasting any of it — using the embed's own native controls
+  // (rather than this app's Play/Pause/Seek buttons) went untracked by
+  // peers entirely, since only sendPlay/sendPause/sendSeek ever sent a
+  // VIDEO_STATE message. The risk that held this back was a feedback loop:
+  // applying an INCOMING synced state also calls iframeCmd(), which causes
+  // this client's own video to fire the exact same real events a genuine
+  // embed-click would — blindly re-broadcasting those would ping-pong
+  // forever between peers.
+  //
+  // electron/playback.js now closes that gap: every command it runs marks
+  // a short window (window.__syncwatchProgrammaticUntil) during which any
+  // resulting native event is tagged `programmatic: true` by the listener
+  // script. Only `programmatic: false` events — i.e. ones NOT caused by a
+  // command we just issued, meaning someone genuinely clicked play/pause
+  // or dragged the seek bar on the embed's own player UI — get broadcast
+  // here, using the same VIDEO_STATE shape and code path sendPlay/
+  // sendPause/sendSeek already use. This applies to any peer's embed
+  // interaction, not just the host's — matching how sendPlay/sendPause/
+  // sendSeek and the keyboard shortcuts already aren't role-gated either.
   //
   // No-op entirely on the browser/web build — there's no event feed there,
   // onVideoEvent doesn't exist, and the estimated-time behavior from before
@@ -246,7 +261,7 @@ export function useSync(ws, code, role, onStreamLoaded) {
     if (!isElectron) return;
 
     const unsubscribe = window.syncwatch.playback.onVideoEvent((payload) => {
-      const { type, currentTime, paused } = payload || {};
+      const { type, currentTime, paused, programmatic } = payload || {};
 
       // A real event of any kind proves a video WAS found on the current
       // page — clears a stale "couldn't find a video" flag left over from
@@ -270,6 +285,7 @@ export function useSync(ws, code, role, onStreamLoaded) {
           localTime.current     = currentTime;
           startedAt.current     = Date.now() - currentTime * 1000;
           refreshStatus();
+          if (!programmatic) ws.send({ type: 'VIDEO_STATE', state: 'play', currentTime, code });
           break;
         case 'pause':
           buffering.current    = false;
@@ -278,6 +294,7 @@ export function useSync(ws, code, role, onStreamLoaded) {
           localTime.current    = currentTime;
           startedAt.current    = null;
           refreshStatus();
+          if (!programmatic) ws.send({ type: 'VIDEO_STATE', state: 'pause', currentTime, code });
           break;
         case 'seeking':
           // Don't touch status yet — 'seeked' below confirms the seek
@@ -289,6 +306,7 @@ export function useSync(ws, code, role, onStreamLoaded) {
           localTime.current = currentTime;
           startedAt.current = (paused === false) ? Date.now() - currentTime * 1000 : null;
           refreshStatus();
+          if (!programmatic) ws.send({ type: 'VIDEO_STATE', state: 'seek', currentTime, code });
           break;
         case 'waiting':
           buffering.current = true;
@@ -306,6 +324,9 @@ export function useSync(ws, code, role, onStreamLoaded) {
           // here too (setStatus) would force a re-render several times a
           // second during normal playback for no visible benefit, since
           // the status text doesn't actually change between timeupdates.
+          // Deliberately never broadcast, programmatic or not — this isn't
+          // a state change, just a position refinement, and broadcasting
+          // several times a second per client was never the ask here.
           localTime.current = currentTime;
           if (localPlaying.current) startedAt.current = Date.now() - currentTime * 1000;
           break;
@@ -318,12 +339,15 @@ export function useSync(ws, code, role, onStreamLoaded) {
       unsubscribe?.();
       clearTimeout(playConfirmTimeout.current);
     };
-    // refreshStatus/setStatus/fmtTime are stable across renders in
-    // practice (no external deps of their own); omitting them here avoids
-    // re-subscribing on every render while keeping the effect's actual
-    // dependency (isElectron never changes at runtime) accurate.
+    // ws/code are stable for the lifetime of a single Room mount (see
+    // Room.jsx's own comment on ws — a reconnect remounts Room from
+    // scratch with a fresh ws, rather than this prop changing in place),
+    // so including them here doesn't cause any extra re-subscriptions in
+    // practice; listed for correctness now that this effect actually uses
+    // them. refreshStatus/setStatus/fmtTime remain intentionally omitted
+    // — stable in practice, no external deps of their own.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [ws, code]);
 
   // Keyboard shortcuts
   useEffect(() => {

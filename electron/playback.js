@@ -38,6 +38,16 @@
 // channel, forwarded here to the renderer over 'playback:video-event' (the
 // channel client-react/src/hooks/useSync.js already subscribes to via
 // preload.js's onVideoEvent — see HANDOFF_PHASE_3.md).
+//
+// Later addition: those same events also now sync play/pause/seek actions
+// taken directly on the embed's OWN native player controls (previously
+// only this app's own Play/Pause/Seek buttons synced to peers at all).
+// buildControlScript marks a short window (window.__syncwatchProgrammaticUntil)
+// whenever IT causes a native event, and buildEventListenerScript's report()
+// tags every event with that flag — useSync.js only re-broadcasts events
+// NOT caused by our own command, which is what makes this safe without an
+// echo loop between peers (see useSync.js's own comment on this for the
+// full reasoning).
 
 const path = require('path');
 const fs = require('fs');
@@ -85,6 +95,21 @@ function buildControlScript(action, seconds) {
           if (window.__syncwatchPauseGuardActive) return Promise.resolve();
           return __syncwatchOriginalPlay(...args);
         };
+      }
+      // Marks a short window during which any native <video> event is
+      // attributable to THIS command, not to the user clicking the embed's
+      // own controls. buildEventListenerScript's report() reads this same
+      // flag (same page/JS context — command script and listener script
+      // both run here) to tag each reported event as 'programmatic' or not.
+      // useSync.js's onVideoEvent only re-broadcasts non-programmatic
+      // play/pause/seeked events — this is what makes it safe to sync off
+      // native events at all without an echo loop (a command causing its
+      // own resulting event to get re-sent back out, which a receiving
+      // peer's OWN resulting event would then do again, forever). 800ms
+      // comfortably covers this function's own reassertion setTimeouts
+      // (60ms/300ms) plus normal IPC/executeJavaScript round-trip time.
+      if (${actionLiteral} !== '__read__') {
+        window.__syncwatchProgrammaticUntil = Date.now() + 800;
       }
       switch (${actionLiteral}) {
         case 'play':
@@ -149,9 +174,12 @@ function buildEventListenerScript() {
 
       window.__syncwatchListenersInstalled = true;
       function report(type) {
+        // See buildControlScript's own comment on __syncwatchProgrammaticUntil
+        // for the full rationale — this is the other half of that mechanism.
+        const programmatic = !!(window.__syncwatchProgrammaticUntil && Date.now() < window.__syncwatchProgrammaticUntil);
         window.syncwatchInternal.reportEvent({
           type, currentTime: v.currentTime, paused: v.paused,
-          duration: v.duration, timestamp: Date.now(),
+          duration: v.duration, timestamp: Date.now(), programmatic,
         });
       }
       ['play', 'pause', 'seeking', 'seeked', 'waiting', 'playing', 'ended'].forEach(evt => {
