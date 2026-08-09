@@ -8,8 +8,10 @@
     "dev:server":    "nodemon server/index.js",
     "dev:client":    "cd client-react && npm run dev",
     "build:client":  "cd client-react && npm run build",
-    "electron:dev":  "npm run build:client && electron .",
-    "electron:pack": "npm run build:client && electron-builder"
+    "electron:dev":       "npm run build:client && electron .",
+    "electron:pack":      "npm run build:client && electron-builder",
+    "electron:pack:ia32": "npm run build:client && electron-builder --win --ia32",
+    "electron:pack:x64":  "npm run build:client && electron-builder --win --x64"
   },
   "dependencies": {
     "@ghostery/adblocker-electron": "^2.18.1",

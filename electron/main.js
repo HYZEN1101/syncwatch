@@ -71,6 +71,17 @@ async function startTunnel() {
       console.warn('[tunnel] ngrok failed, falling back to localtunnel:', e.message);
       // Falls through to localtunnel below rather than giving up entirely —
       // a bad/expired token shouldn't mean no tunnel at all.
+      //
+      // This same path is also what makes the app work at all on a 32-bit
+      // (ia32) Windows build (see package.json's electron:pack:ia32
+      // script): @ngrok/ngrok is a native Rust/N-API module and only ships
+      // prebuilt binaries for 64-bit platforms — no win32-ia32 variant
+      // exists to install at all. On ia32, require('@ngrok/ngrok') above
+      // (or the .forward() call) throws here every time, which this catch
+      // already handles exactly like any other ngrok failure — silently
+      // falling back to localtunnel. Nothing further to fix; this was
+      // already safe by construction, just worth knowing why ngrok never
+      // works on that build if it ever comes up again.
     }
   }
 

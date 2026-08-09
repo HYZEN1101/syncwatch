@@ -11,7 +11,7 @@ import { useState, useEffect, useRef } from 'react';
 // same reasoning as FloatingReactions/AmbientParticles — the video is a
 // native view Electron draws above regular page content, so this would be
 // invisible over the video area.
-const SPRITES = ['🫧', '✨', '🌸', '🌺', '🌼', '🧸', '🍬', '🍭', '🍫', '🍕', '🍩', '🎈', '🍰', '🧁'];
+const SPRITES = ['🎆', '🎇', '🌸', '🌺', '🌼', '🧸', '🍬', '🍭', '🍫', '🍕', '🍩', '🎈', '🍰', '🧁'];
 
 export function WhimsySprites({ onSpriteClick }) {
   const [sprites, setSprites] = useState([]);
