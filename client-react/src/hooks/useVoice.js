@@ -5,9 +5,28 @@ const ICE = [
   { urls: 'stun:stun1.l.google.com:19302' },
 ];
 
-export function useVoice(ws, code) {
+// myId: this client's own peer id (Room.jsx's `session.get('sw_id')`) —
+// needed for the polite/impolite tie-break below. Without a stable id to
+// compare, there'd be no deterministic way to decide which side backs off
+// when both peers happen to send each other an offer at close to the same
+// time (see handleSignal's own comment on this).
+export function useVoice(ws, code, myId) {
   const pcs         = useRef({});        // peerId → RTCPeerConnection
   const streamRef   = useRef(null);
+  // Everyone currently known to be in the room, tracked independently of
+  // voice-join state — this is what makes joinVoice() below actually able
+  // to call people who were already in the room before you clicked Join
+  // Voice. Previously this hook had no concept of "who's here" at all; it
+  // only ever reacted to a PEER_JOINED/ROOM_JOINED event happening to fire
+  // AFTER mic access was already granted, which meant two people already
+  // in the same room who both clicked "Join Voice" never actually called
+  // each other — nothing in the old code ever initiated a connection to
+  // someone already present. That was the actual root cause of voice
+  // being "basically non-functional": mic access worked fine on its own
+  // (see ensureMic's own diagnostics), but the connection to a peer that
+  // makes that mic audible to anyone was never being established at all
+  // in the realistic case.
+  const peerIdsRef  = useRef(new Set());
   const [micActive, setMicActive] = useState(false);
   const [muted,     setMuted]     = useState(false);
   const [status,    setStatus]    = useState('Click to join voice');
@@ -101,16 +120,44 @@ export function useVoice(ws, code) {
   }, [ws, code, createPC]);
 
   const handleSignal = useCallback(async (fromId, signal) => {
-    if (!await ensureMic()) return;
     if (signal.type === 'offer') {
-      const pc     = createPC(fromId);
+      if (!await ensureMic()) return;
+      // Perfect-negotiation glare handling: both sides calling each other
+      // at close to the same time (the exact scenario joinVoice() below
+      // now creates — everyone calls everyone they already know about)
+      // means it's entirely possible we're ABOUT to receive an offer from
+      // someone we ALSO just sent one to. Without handling this, both
+      // connections would fight over the same RTCPeerConnection's
+      // signaling state and one (or both) sides would throw / end up
+      // stuck. The standard resolution: pick a deterministic "polite"
+      // side (here, whoever's peer id sorts higher) who backs off — rolls
+      // back their own outgoing offer and accepts the incoming one
+      // instead — while the "impolite" side just ignores the incoming
+      // offer entirely and keeps waiting for its own to be answered. Both
+      // sides compare the same two ids, so they always agree on who's
+      // which, with no coordination message needed.
+      let pc = pcs.current[fromId];
+      const haveCollision = pc && pc.signalingState !== 'stable';
+      const polite = String(myId) > String(fromId);
+      if (haveCollision && !polite) return; // impolite: ignore, keep our own offer in flight
+
+      if (!pc) pc = createPC(fromId);
+      if (haveCollision) {
+        // Polite side: abandon our own in-flight offer, accept theirs.
+        await pc.setLocalDescription({ type: 'rollback' }).catch(() => {});
+      }
       await pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
       ws.send({ type: 'VOICE_SIGNAL', targetId: fromId, code, signal: { type: 'answer', sdp: answer } });
     } else if (signal.type === 'answer') {
       const pc = pcs.current[fromId];
-      if (pc && pc.signalingState !== 'stable') {
+      // Only valid to apply an answer while we're actually waiting on one
+      // (we sent an offer and haven't gotten a response yet) — anything
+      // else (already stable, or mid-rollback from the glare handling
+      // above) means this answer arrived for an offer we've since
+      // abandoned, and applying it would just throw.
+      if (pc && pc.signalingState === 'have-local-offer') {
         await pc.setRemoteDescription(new RTCSessionDescription(signal.sdp)).catch(() => {});
       }
     } else if (signal.type === 'ice') {
@@ -119,7 +166,7 @@ export function useVoice(ws, code) {
         await pc.addIceCandidate(new RTCIceCandidate(signal.candidate)).catch(() => {});
       }
     }
-  }, [ws, code, createPC]);
+  }, [ws, code, createPC, myId]);
 
   function disconnectPeer(peerId) {
     const pc = pcs.current[peerId];
@@ -137,15 +184,34 @@ export function useVoice(ws, code) {
   }, [muted]);
 
   const joinVoice = useCallback(async () => {
-    await ensureMic();
-  }, []);
+    const ok = await ensureMic();
+    if (!ok) return;
+    // The actual fix: call everyone already known to be in the room, not
+    // just wait for a future arrival. Safe to call all of them
+    // unconditionally (rather than needing our own tie-break on the
+    // calling side) because handleSignal's glare handling above already
+    // resolves the case where they're doing the exact same thing back to
+    // us at the same moment.
+    peerIdsRef.current.forEach(peerId => callPeer(peerId));
+  }, [callPeer]);
 
   // Wire up WS events
   useEffect(() => {
     const offSig  = ws.on('VOICE_SIGNAL', msg => handleSignal(msg.fromId, msg.signal));
-    const offJoin = ws.on('PEER_JOINED',  msg => { if (micActive) callPeer(msg.peerId); });
-    const offLeft = ws.on('PEER_LEFT',    msg => disconnectPeer(msg.peerId));
-    const offRoom = ws.on('ROOM_JOINED',  msg => { if (micActive) (msg.peers||[]).forEach(p => callPeer(p.id)); });
+    const offJoin = ws.on('PEER_JOINED',  msg => {
+      peerIdsRef.current.add(msg.peerId);
+      if (micActive) callPeer(msg.peerId);
+    });
+    const offLeft = ws.on('PEER_LEFT',    msg => {
+      peerIdsRef.current.delete(msg.peerId);
+      disconnectPeer(msg.peerId);
+    });
+    const offRoom = ws.on('ROOM_JOINED',  msg => {
+      (msg.peers || []).forEach(p => {
+        peerIdsRef.current.add(p.id);
+        if (micActive) callPeer(p.id);
+      });
+    });
     return () => { offSig(); offJoin(); offLeft(); offRoom(); };
   }, [ws, micActive, callPeer, handleSignal]);
 

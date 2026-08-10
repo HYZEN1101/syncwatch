@@ -258,7 +258,7 @@ export function Room({ ws, onLeave }) {
     if (url) { try { setStreamHostname(new URL(url).hostname); } catch {} }
     checkBridgeRef.current?.();
   });
-  const voice = useVoice(ws, code);
+  const voice = useVoice(ws, code, myId);
   const chat  = useChat(ws, code, initialChat);
   const whimsy = useWhimsy(ws, code);
 
