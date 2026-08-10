@@ -542,6 +542,12 @@ button { font-family: var(--font-sans); font-weight: 500; }
 }
 .theme-dark .bubble-peer { background: var(--color-surface-container-highest); }
 
+/* Reply button — hidden until hovering the message row it belongs to, so
+   the log doesn't show an icon on every single line at rest. */
+.chat-reply-btn { opacity: 0; transition: opacity 0.15s, background 0.15s, color 0.15s; }
+.chat-msg-row:hover .chat-reply-btn { opacity: 1; }
+.chat-reply-btn:hover { background: rgba(167,46,74,0.08); color: var(--color-primary) !important; }
+
 /* ── Peer avatar ──────────────────────────────── */
 .peer-avatar {
   width: 34px; height: 34px; border-radius: 50%;

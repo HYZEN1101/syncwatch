@@ -45,6 +45,8 @@ function broadcast(code, obj, except = null) {
 
 wss.on('connection', (ws) => {
   ws.roomCode = null;
+  ws.isAlive  = true;
+  ws.on('pong', () => { ws.isAlive = true; });
 
   ws.on('message', (raw) => {
     let msg;
@@ -60,6 +62,43 @@ wss.on('connection', (ws) => {
   });
 });
 
+// Heartbeat — periodically pings every open connection and terminates any
+// that didn't pong since the last sweep. This exists because a connection
+// can die silently (a network blip, an ngrok tunnel restarting, a laptop
+// sleeping) without the server ever getting a proper 'close' event for
+// it — TCP doesn't always surface a broken connection promptly, or at
+// all, without something actively probing it. Without this, a dead
+// connection can sit in a room's `peers` Set indefinitely, looking
+// perfectly "open" (readyState never flips) to anything that later tries
+// to broadcast to it.
+//
+// This is the general-purpose backstop for that whole class of problem —
+// roomManager.js's rejoinAsHost/join also now explicitly evict a stale
+// same-identity connection the moment a reconnect arrives (a same-tick
+// fix, not waiting up to HEARTBEAT_MS for this sweep), which is what
+// actually resolved the reported "duplicate host peer, every message
+// doubled, one copy shows an undefined name" bug. This heartbeat instead
+// covers everything that fix doesn't: a peer who reconnects as a NEW room
+// entirely, a tab that's just closed with no clean disconnect, etc. —
+// so `room.peers` (and the empty-room grace-period timer in
+// roomManager.js's leave()) stay accurate even without a matching
+// reconnect ever happening.
+const HEARTBEAT_MS = 30000;
+const heartbeatInterval = setInterval(() => {
+  wss.clients.forEach((ws) => {
+    if (ws.isAlive === false) {
+      // terminate() forces the socket closed immediately (unlike
+      // close(), which waits for a graceful handshake a truly-dead
+      // connection will never complete) — this fires the 'close' handler
+      // above synchronously enough to run rooms.leave() for it right away.
+      return ws.terminate();
+    }
+    ws.isAlive = false;
+    ws.ping();
+  });
+}, HEARTBEAT_MS);
+wss.on('close', () => clearInterval(heartbeatInterval));
+
 function handle(ws, msg) {
   switch (msg.type) {
 
@@ -73,11 +112,12 @@ function handle(ws, msg) {
       if (msg.previousCode) {
         const existing = rooms.get(msg.previousCode);
         if (existing && existing.host.displayName === msg.displayName) {
-          const result = rooms.rejoinAsHost(msg.previousCode, ws);
+          const result = rooms.rejoinAsHost(msg.previousCode, ws, msg.displayName);
           if (result.ok) {
             send(ws, {
               type: MSG.ROOM_CREATED, code: msg.previousCode, peerId: ws.id, role: 'host', rejoined: true,
               streamUrl: result.streamUrl, chatHistory: result.chatHistory, lastVideoState: result.lastVideoState,
+              whimsyEnabled: result.whimsyEnabled,
             });
             return;
           }
@@ -85,8 +125,12 @@ function handle(ws, msg) {
       }
 
       if (ws.roomCode) rooms.leave(ws.roomCode, ws);
-      const code = rooms.create(ws, msg.displayName);
-      send(ws, { type: MSG.ROOM_CREATED, code, peerId: ws.id, role: 'host' });
+      // whimsyEnabled seeds the room's starting state from whoever creates
+      // it — see roomManager.js's create() and messageTypes.js's
+      // WHIMSY_SET comment. Defaults to false (via roomManager's own
+      // default param) if the client didn't send one at all.
+      const code = rooms.create(ws, msg.displayName, !!msg.whimsyEnabled);
+      send(ws, { type: MSG.ROOM_CREATED, code, peerId: ws.id, role: 'host', whimsyEnabled: !!msg.whimsyEnabled });
       break;
     }
 
@@ -103,6 +147,7 @@ function handle(ws, msg) {
         // get the current movie URL, recent chat, and last known playback
         // position/state without the host needing to do anything.
         streamUrl: result.streamUrl, chatHistory: result.chatHistory, lastVideoState: result.lastVideoState,
+        whimsyEnabled: result.whimsyEnabled,
       });
       broadcast(code, { type: MSG.PEER_JOINED, peerId: ws.id, displayName: msg.displayName }, ws);
       break;
@@ -161,12 +206,24 @@ function handle(ws, msg) {
       if (!ws.roomCode) return;
       const text = String(msg.text || '').trim();
       if (!text) return;
+      // Reply reference, if the client attached one (see ChatPanel.jsx's
+      // reply feature) — re-built from scratch here rather than trusted
+      // as-is, same as `text` above, since it's still user-influenced
+      // data crossing the wire. Only the two fields actually rendered are
+      // kept; anything else the client sent is dropped.
+      let replyTo = null;
+      if (msg.replyTo && typeof msg.replyTo === 'object') {
+        const rFromName = String(msg.replyTo.fromName || '').slice(0, 60);
+        const rText     = String(msg.replyTo.text || '').slice(0, 140);
+        if (rText) replyTo = { fromName: rFromName, text: rText };
+      }
       const payload = {
         type:     MSG.CHAT_MSG,
         text:     text.slice(0, 500),
         fromName: ws.displayName,
         fromId:   ws.id,
         ts:       Date.now(),
+        ...(replyTo ? { replyTo } : {}),
       };
       rooms.addChatMessage(ws.roomCode, payload); // remember it for future (re)joiners
       broadcast(ws.roomCode, payload, ws);
@@ -187,6 +244,24 @@ function handle(ws, msg) {
     case MSG.CONFETTI: {
       if (!ws.roomCode) return;
       broadcast(ws.roomCode, { type: MSG.CONFETTI, fromName: ws.displayName }, ws);
+      break;
+    }
+
+    case MSG.WHIMSY_SET: {
+      if (!ws.roomCode) return;
+      const enabled = !!msg.enabled;
+      rooms.setWhimsyEnabled(ws.roomCode, enabled);
+      // Unlike REACTION_BURST/CONFETTI above (which exclude the sender —
+      // their own trigger already fires a local effect immediately, see
+      // useWhimsy.js's spawnBurst), this one does NOT exclude the sender.
+      // There's no separate "local echo" for a toggle the way there is
+      // for a burst; broadcasting to everyone including whoever flipped
+      // it is what makes the client's own state simple — one incoming
+      // WHIMSY_SET handler is the single source of truth for `enabled`,
+      // whether it's confirming your own click or reflecting someone
+      // else's, rather than needing an optimistic-local-set-that-might-
+      // disagree-with-the-echo scheme.
+      broadcast(ws.roomCode, { type: MSG.WHIMSY_SET, enabled });
       break;
     }
 

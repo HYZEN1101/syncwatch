@@ -26,4 +26,12 @@ module.exports = {
   // CHAT_MSG is, just with no history kept.
   REACTION_BURST: 'REACTION_BURST',
   CONFETTI:       'CONFETTI',
+  // The on/off toggle itself, as a room-wide state — added after testing
+  // showed this was purely per-device before (each person's own toggle,
+  // never shared), which isn't what "Whimsy Mode" should mean for a
+  // shared-viewing feature. Whoever flips it updates it for everyone in
+  // the room; a (re)joiner picks up the room's current value via
+  // ROOM_JOINED/ROOM_CREATED (see roomManager.js), the same way they pick
+  // up streamUrl/chatHistory/lastVideoState.
+  WHIMSY_SET: 'WHIMSY_SET',
 };

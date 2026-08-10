@@ -6,10 +6,21 @@ import { isWhimsyEnabled, persistWhimsyEnabled } from '../whimsy';
 // playback sync in any way — every event here is purely cosmetic and never
 // affects VIDEO_STATE or timing, per the spec's own top-line principle.
 //
-// Both sending AND receiving are gated behind the LOCAL `enabled` flag —
-// turning Whimsy off is meant to give a genuinely clean, distraction-free
-// UI regardless of what other peers have it set to, similar in spirit to a
-// reduced-motion opt-out rather than a global room setting.
+// The on/off toggle is a ROOM-WIDE state (see messageTypes.js's WHIMSY_SET
+// comment) — it used to be purely per-device (each person's own local
+// toggle, never shared), which real testing showed reads as a bug for a
+// shared-viewing feature: one person turning it on didn't turn it on for
+// anyone else, so reactions/confetti they triggered just silently never
+// appeared for peers who hadn't separately flipped their own switch.
+// Toggling it now round-trips through the server (WHIMSY_SET) and applies
+// to everyone in the room; a (re)joiner picks up the room's current value
+// from ROOM_JOINED/ROOM_CREATED. isWhimsyEnabled()/persistWhimsyEnabled()
+// (localStorage) are now used only as: (a) this device's best-guess
+// starting value before any server round trip has happened yet, and (b)
+// the seed value sent when actually CREATING a brand new room (see
+// Lobby.jsx's handleCreate) — once connected, the server is the single
+// source of truth.
+//
 // Minimum time between confetti bursts actually starting, regardless of
 // source (host button spam, a flood of PEER_JOINED, or a rapid run of
 // incoming CONFETTI broadcasts from other peers). ConfettiLayer appends
@@ -39,12 +50,14 @@ export function useWhimsy(ws, code) {
     return true;
   }
 
+  // Sends the request; doesn't set local state directly. The WHIMSY_SET
+  // subscription below is what actually applies the change, whether it's
+  // confirming your own click (server echoes it back to everyone,
+  // sender included) or reflecting someone else's toggle — a single
+  // code path for both, rather than an optimistic local set that could
+  // end up disagreeing with the echo.
   function toggle() {
-    setEnabled(prev => {
-      const next = !prev;
-      persistWhimsyEnabled(next);
-      return next;
-    });
+    ws.send({ type: 'WHIMSY_SET', enabled: !enabled, code });
   }
 
   const spawnBurst = useCallback((emoji) => {
@@ -98,7 +111,38 @@ export function useWhimsy(ws, code) {
       if (!enabledRef.current) return;
       bumpConfetti();
     });
-    return () => { offReaction(); offConfetti(); offPeerJoined(); };
+    // The room-wide toggle itself — applies whether this is confirming
+    // OUR OWN toggle() call above or reflecting a peer's. Also updates
+    // this device's local preference, so the next time THIS person
+    // creates a brand new room, it starts with whatever was last agreed
+    // on rather than a stale, unrelated older preference.
+    const offWhimsySet = ws.on('WHIMSY_SET', (msg) => {
+      setEnabled(!!msg.enabled);
+      persistWhimsyEnabled(!!msg.enabled);
+    });
+    // Picks up the room's CURRENT whimsy state on join/rejoin — without
+    // this, a joining peer would sit at their own local default (often
+    // off) until the next time someone happens to toggle it, rather than
+    // starting already in sync with everyone already in the room.
+    // typeof-checked rather than truthy-checked because `false` is a
+    // meaningful, common value here (a room with Whimsy off) that must
+    // not be skipped.
+    const offRoomJoined = ws.on('ROOM_JOINED', (msg) => {
+      if (typeof msg.whimsyEnabled === 'boolean') {
+        setEnabled(msg.whimsyEnabled);
+        persistWhimsyEnabled(msg.whimsyEnabled);
+      }
+    });
+    const offRoomCreated = ws.on('ROOM_CREATED', (msg) => {
+      if (typeof msg.whimsyEnabled === 'boolean') {
+        setEnabled(msg.whimsyEnabled);
+        persistWhimsyEnabled(msg.whimsyEnabled);
+      }
+    });
+    return () => {
+      offReaction(); offConfetti(); offPeerJoined();
+      offWhimsySet(); offRoomJoined(); offRoomCreated();
+    };
   }, [ws, spawnBurst]);
 
   return { enabled, toggle, bursts, sendReaction, confettiKey, triggerConfetti };

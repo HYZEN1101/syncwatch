@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from 'react';
 import { session } from '../session';
 import { HelpTour } from '../components/HelpTour';
 import { ThemeSwitcher } from '../components/ThemeSwitcher';
+import { isWhimsyEnabled } from '../whimsy';
 
 function FloralDeco() {
   const items = [
@@ -172,7 +173,12 @@ export function Lobby({ ws, onJoined }) {
   function createRoom() {
     if (!name.trim()) { setError('Enter your name first.'); return; }
     if (connStatus !== 'open') { setError('Not connected — check server address and click ↺.'); return; }
-    setError(''); ws.send({ type:'CREATE_ROOM', displayName:name.trim() });
+    setError('');
+    // Seeds the ROOM's starting Whimsy state from this device's own
+    // last-used preference (see useWhimsy.js's top comment) — once
+    // connected, the server becomes the single source of truth and this
+    // value is only ever read here, at creation time.
+    ws.send({ type:'CREATE_ROOM', displayName:name.trim(), whimsyEnabled: isWhimsyEnabled() });
   }
   function joinRoom() {
     if (!name.trim()) { setError('Enter your name first.'); return; }

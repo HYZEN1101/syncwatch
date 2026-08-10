@@ -18,7 +18,7 @@ class RoomManager {
     this.rooms = new Map(); // code → { host, peers, emptyTimer, streamUrl, chatHistory }
   }
 
-  create(ws, displayName) {
+  create(ws, displayName, whimsyEnabled = false) {
     let code = generateRoomCode();
     while (this.rooms.has(code)) code = generateRoomCode();
 
@@ -43,6 +43,10 @@ class RoomManager {
                               // this stay null, which callers already
                               // handle the same way they handle a null
                               // streamUrl.
+      whimsyEnabled,          // room-wide, not per-device (see messageTypes.js's
+                              // WHIMSY_SET comment) — seeded from whoever
+                              // creates the room's own last-used local
+                              // preference, then shared from here on.
     });
     return code;
   }
@@ -50,6 +54,29 @@ class RoomManager {
   join(code, ws, displayName) {
     const room = this.rooms.get(code);
     if (!room) return { ok: false, reason: 'Room not found' };
+
+    // Same reconnect-duplicate risk as rejoinAsHost, for a returning
+    // watcher (refresh, brief network blip) — an old connection for the
+    // same person can still be sitting in room.peers if the server hasn't
+    // noticed it died yet (see index.js's heartbeat comment). Evict it
+    // before adding the new one. Matched by displayName rather than a
+    // persistent id — watchers don't carry anything like the host's
+    // previousCode across a reconnect — so this is an imperfect heuristic
+    // (two real people sharing a display name in the same room would
+    // collide), but it's what's actually available here, and false
+    // positives are rare and low-stakes (worst case, a genuinely different
+    // same-named peer gets disconnected and has to rejoin). Restricted to
+    // role === 'watcher' specifically so this can never accidentally
+    // evict the host via a name collision.
+    const stale = [...room.peers].find(p => p !== ws && p.role === 'watcher' && p.displayName === displayName);
+    if (stale) {
+      room.peers.delete(stale);
+      try { stale.terminate ? stale.terminate() : stale.close(); } catch {}
+    }
+
+    // Checked AFTER dedup above — otherwise a room sitting exactly at
+    // capacity only because of its own leftover stale entry for THIS
+    // SAME person would wrongly reject their own reconnect as "full".
     if (room.peers.size >= 10) return { ok: false, reason: 'Room full' };
 
     // Someone is joining — cancel any pending deletion timer
@@ -74,6 +101,7 @@ class RoomManager {
       streamUrl: room.streamUrl,         // let the caller resend STREAM_URL
       chatHistory: room.chatHistory,     // let the caller replay recent chat
       lastVideoState: room.lastVideoState, // let the caller resume near the actual position
+      whimsyEnabled: room.whimsyEnabled,   // so a (re)joiner starts synced, not off-by-default
     };
   }
 
@@ -82,6 +110,13 @@ class RoomManager {
   setStreamUrl(code, url) {
     const room = this.rooms.get(code);
     if (room) room.streamUrl = url;
+  }
+
+  // Room-wide Whimsy Mode on/off — see messageTypes.js's WHIMSY_SET
+  // comment. Whoever toggles it updates this for everyone.
+  setWhimsyEnabled(code, enabled) {
+    const room = this.rooms.get(code);
+    if (room) room.whimsyEnabled = enabled;
   }
 
   // Record the room's most recent play/pause/seek so a (re)joining peer
@@ -143,17 +178,41 @@ class RoomManager {
   // This lets the reconnecting client rejoin the SAME room+code
   // instead of being told "Room not found" or silently creating a
   // brand new one.
-  rejoinAsHost(code, ws) {
+  rejoinAsHost(code, ws, displayName) {
     const room = this.rooms.get(code);
     if (!room) return { ok: false };
     if (room.emptyTimer) { clearTimeout(room.emptyTimer); room.emptyTimer = null; }
+
+    // The OLD host connection (from before this reconnect) may still be
+    // sitting in room.peers — the server might not have noticed it died
+    // yet (see index.js's heartbeat comment for why a connection can go
+    // silently dead without ever firing 'close'). Evict it explicitly
+    // here, in the same tick as the reconnect, rather than waiting for
+    // the heartbeat's next sweep — this is what actually fixes "two host
+    // peers after reconnecting, every chat message doubled, one copy
+    // showing an undefined name": without this, room.peers briefly (or,
+    // pre-heartbeat, indefinitely) held BOTH connections at once, and the
+    // stale one was still "open" enough from the server's point of view
+    // to receive a broadcast.
+    const staleHost = room.host;
+    if (staleHost && staleHost !== ws) {
+      room.peers.delete(staleHost);
+      try { staleHost.terminate ? staleHost.terminate() : staleHost.close(); } catch {}
+    }
+
     ws.id = require('crypto').randomUUID();
     ws.roomCode = code;
+    // This was missing entirely before — every chat message sent right
+    // after a host reconnect had `fromName: undefined` baked into its own
+    // broadcast payload, which is the other half of the "undefined name"
+    // symptom (the CORRECTLY-named copy a sender sees locally comes from
+    // its own optimistic self-render, not from this payload at all).
+    ws.displayName = displayName;
     ws.role = 'host';
     ws.hasControl = false;
     room.host = ws;
     room.peers.add(ws);
-    return { ok: true, streamUrl: room.streamUrl, chatHistory: room.chatHistory, lastVideoState: room.lastVideoState };
+    return { ok: true, streamUrl: room.streamUrl, chatHistory: room.chatHistory, lastVideoState: room.lastVideoState, whimsyEnabled: room.whimsyEnabled };
   }
 
   get(code) {

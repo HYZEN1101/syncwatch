@@ -4,14 +4,33 @@ const REACTIONS = ['❤️','🔥','✨','😂','😮','👏'];
 
 export function ChatPanel({ messages, sendMessage, onReact, whimsyEnabled }) {
   const [input, setInput] = useState('');
+  // The message someone tapped "reply" on — { fromName, text } — shown as
+  // a preview strip above the input until sent or cancelled. Kept as a
+  // small, deliberately non-navigable snippet (see the reply button's own
+  // comment below for why this isn't full threading).
+  const [replyTo, setReplyTo] = useState(null);
   const logRef = useRef(null);
-  // Track last timestamp group to avoid re-computing on every render
-  const lastMinRef = useRef(null);
+  const hasScrolledOnceRef = useRef(false);
 
-  // Auto-scroll only when already at bottom
+  // Two different autoscroll behaviors, not one:
+  //  - On the very FIRST time this panel has anything to show (mount with
+  //    replayed history, or the first message ever), always jump straight
+  //    to the bottom — there's no "was I already at the bottom" question
+  //    yet, since there's no prior scroll position to have drifted from.
+  //    Without this, joining a room with existing chat history left the
+  //    panel sitting at the TOP of that history instead of the most
+  //    recent messages.
+  //  - On every message AFTER that, only auto-scroll if the person was
+  //    already near the bottom — so scrolling up to read older messages
+  //    doesn't get yanked back down by a new one arriving.
   useEffect(() => {
     const log = logRef.current;
-    if (!log) return;
+    if (!log || messages.length === 0) return;
+    if (!hasScrolledOnceRef.current) {
+      log.scrollTop = log.scrollHeight;
+      hasScrolledOnceRef.current = true;
+      return;
+    }
     const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
     if (atBottom) log.scrollTop = log.scrollHeight;
   }, [messages]);
@@ -19,9 +38,10 @@ export function ChatPanel({ messages, sendMessage, onReact, whimsyEnabled }) {
   const submit = useCallback(() => {
     const text = input.trim();
     if (!text) return;
-    sendMessage(text);
+    sendMessage(text, replyTo);
     setInput('');
-  }, [input, sendMessage]);
+    setReplyTo(null);
+  }, [input, sendMessage, replyTo]);
 
   function escHtml(s) {
     return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -34,7 +54,7 @@ export function ChatPanel({ messages, sendMessage, onReact, whimsyEnabled }) {
     const d = new Date(msg.ts);
     const mk = `${d.getHours()}:${String(d.getMinutes()).padStart(2,'0')}`;
     if (mk !== lastMin) { grouped.push({ type:'stamp', time: d.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}) }); lastMin = mk; }
-    grouped.push({ type:'msg', msg });
+    grouped.push(msg.system ? { type:'system', msg } : { type:'msg', msg });
   }
 
   return (
@@ -61,15 +81,61 @@ export function ChatPanel({ messages, sendMessage, onReact, whimsyEnabled }) {
             </div>
           );
 
+          // "X joined the room" / "X left the room" — centered, no bubble,
+          // no avatar/hover-reply affordance (there's nothing to reply to).
+          if (item.type === 'system') {
+            const { msg } = item;
+            const label = `${msg.displayName || 'Someone'} ${msg.kind === 'left' ? 'left' : 'joined'} the room`;
+            return (
+              <div key={msg.id} style={{ textAlign:'center', margin:'2px 0' }}>
+                <span style={{ fontSize:11, fontStyle:'italic', color:'var(--color-outline)', opacity:0.8 }}>
+                  {label}
+                </span>
+              </div>
+            );
+          }
+
           const { msg } = item;
           return (
-            <div key={i} style={{ display:'flex', flexDirection:'column', alignItems: msg.self ? 'flex-end' : 'flex-start', gap:3 }}>
+            <div key={i} className="chat-msg-row"
+              style={{ display:'flex', flexDirection:'column', alignItems: msg.self ? 'flex-end' : 'flex-start', gap:3, position:'relative' }}>
               {!msg.self && (
                 <span style={{ fontSize:10, fontWeight:600, color:'var(--color-outline)', marginLeft:4 }}
                   dangerouslySetInnerHTML={{ __html: escHtml(msg.fromName) }} />
               )}
-              <div className={`${msg.self ? 'bubble-self' : 'bubble-peer'}${whimsyEnabled ? ' whimsy-rainbow' : ''}`}
-                dangerouslySetInnerHTML={{ __html: escHtml(msg.text) }} />
+              <div style={{ display:'flex', alignItems:'center', gap:4, flexDirection: msg.self ? 'row-reverse' : 'row' }}>
+                <div className={`${msg.self ? 'bubble-self' : 'bubble-peer'}${whimsyEnabled ? ' whimsy-rainbow' : ''}`}>
+                  {msg.replyTo && (
+                    <div style={{
+                      fontSize:11, opacity:0.75, marginBottom:4, paddingLeft:6,
+                      borderLeft:'2px solid currentColor', lineHeight:1.3,
+                    }}>
+                      <div style={{ fontWeight:600 }} dangerouslySetInnerHTML={{ __html: escHtml(msg.replyTo.fromName) }} />
+                      <div style={{ overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}
+                        dangerouslySetInnerHTML={{ __html: escHtml(msg.replyTo.text) }} />
+                    </div>
+                  )}
+                  <div dangerouslySetInnerHTML={{ __html: escHtml(msg.text) }} />
+                </div>
+                {/* Reply — a lightweight quote-and-reference, not full
+                    threading: tapping it just pre-fills a quoted snippet
+                    above the input, the same way a text message "swipe to
+                    reply" works. There's no click-to-jump-to-original and
+                    no reply chains beyond one level; that's a deliberate
+                    scope decision, not a limitation to fix later, unless
+                    real usage shows it's actually needed. Hidden until
+                    hover (via .chat-msg-row:hover in index.css) so the log
+                    doesn't get visually noisy with an icon on every line. */}
+                <button className="chat-reply-btn" title="Reply"
+                  onClick={() => setReplyTo({ fromName: msg.self ? 'You' : msg.fromName, text: msg.text })}
+                  style={{
+                    background:'none', border:'none', cursor:'pointer', flexShrink:0,
+                    color:'var(--color-outline)', display:'flex', padding:3, borderRadius:'50%',
+                  }}
+                >
+                  <span className="material-symbols-outlined" style={{ fontSize:15 }}>reply</span>
+                </button>
+              </div>
             </div>
           );
         })}
@@ -89,14 +155,39 @@ export function ChatPanel({ messages, sendMessage, onReact, whimsyEnabled }) {
         ))}
       </div>
 
+      {/* Reply preview strip — shown above the input while replyTo is set */}
+      {replyTo && (
+        <div style={{
+          display:'flex', alignItems:'center', gap:8, padding:'6px 12px',
+          borderTop:'1px solid rgba(222,191,194,0.15)',
+          background:'var(--color-surface-container-low)', flexShrink:0,
+        }}>
+          <span className="material-symbols-outlined" style={{ fontSize:16, color:'var(--color-primary)', flexShrink:0 }}>reply</span>
+          <div style={{ flex:1, minWidth:0, fontSize:11, lineHeight:1.3 }}>
+            <div style={{ fontWeight:600, color:'var(--color-primary)' }}
+              dangerouslySetInnerHTML={{ __html: escHtml(replyTo.fromName) }} />
+            <div style={{ color:'var(--color-outline)', overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}
+              dangerouslySetInnerHTML={{ __html: escHtml(replyTo.text) }} />
+          </div>
+          <button onClick={() => setReplyTo(null)} title="Cancel reply"
+            style={{ background:'none', border:'none', cursor:'pointer', display:'flex', color:'var(--color-outline)', flexShrink:0 }}
+          >
+            <span className="material-symbols-outlined" style={{ fontSize:16 }}>close</span>
+          </button>
+        </div>
+      )}
+
       {/* Input */}
       <div style={{ padding:'8px 10px', borderTop:'1px solid rgba(222,191,194,0.15)', background:'var(--color-surface-container-lowest)', flexShrink:0 }}>
         <div style={{ display:'flex', alignItems:'center', gap:6 }}>
           <input
             value={input}
             onChange={e => setInput(e.target.value)}
-            onKeyDown={e => { if (e.key==='Enter' && !e.shiftKey) { e.preventDefault(); submit(); } }}
-            placeholder="Type a message…"
+            onKeyDown={e => {
+              if (e.key==='Enter' && !e.shiftKey) { e.preventDefault(); submit(); }
+              if (e.key==='Escape' && replyTo) setReplyTo(null);
+            }}
+            placeholder={replyTo ? `Reply to ${replyTo.fromName}…` : 'Type a message…'}
             className={whimsyEnabled ? 'whimsy-rainbow' : ''}
             style={{
               flex:1, border:'1.5px solid var(--color-outline-variant)',
