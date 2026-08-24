@@ -82,16 +82,35 @@ export function useVoice(ws, code, myId) {
 
     // Remote audio — create element fresh, always clean up on track end
     pc.ontrack = (e) => {
+      console.log(`[voice] ontrack from ${peerId} — ${e.streams[0]?.getTracks().length ?? 0} track(s)`);
       const audioId = `sw-audio-${peerId}`;
       let el = document.getElementById(audioId);
       if (!el) {
         el = document.createElement('audio');
         el.id = audioId;
         el.autoplay = true;
+        el.muted = false; // explicit — never want a "silently defaults to muted" surprise
+        el.volume = 1.0;
         document.body.appendChild(el);
       }
       el.srcObject = e.streams[0];
-      // If the stream ends, remove the element
+      // Relying on the `autoplay` ATTRIBUTE alone isn't reliable for an
+      // element created and wired up dynamically via script — this is the
+      // single most common "the connection succeeds but nobody hears
+      // anything" cause in WebRTC apps generally. Calling play()
+      // explicitly means any autoplay-policy block actually surfaces as a
+      // rejected promise we can see and react to, instead of silently
+      // never producing sound with zero trace of why.
+      el.play().catch(err => {
+        console.warn(`[voice] audio playback blocked for peer ${peerId}:`, err.name, err.message);
+        setStatus('Voice connected, but playback blocked — click anywhere in the window');
+        // Fallback: browsers that block an unprompted play() will still
+        // allow one immediately after a genuine user gesture. Retry once
+        // on the next click anywhere, rather than requiring the person to
+        // find and click something voice-specific.
+        const retry = () => { el.play().catch(() => {}); document.removeEventListener('click', retry); };
+        document.addEventListener('click', retry, { once: true });
+      });
       e.streams[0].getTracks().forEach(t => {
         t.onended = () => { el.remove(); };
       });
@@ -102,7 +121,18 @@ export function useVoice(ws, code, myId) {
         ws.send({ type: 'VOICE_SIGNAL', targetId: peerId, code, signal: { type: 'ice', candidate: e.candidate } });
     };
 
+    // Logged separately from connectionState below — iceConnectionState is
+    // finer-grained and can surface ICE-specific trouble (e.g. stuck in
+    // 'checking', meaning candidates are being exchanged but never
+    // pairing up successfully — common with strict NATs neither STUN
+    // server here can help with) even in cases where connectionState's
+    // own aggregate reporting lags or is ambiguous.
+    pc.oniceconnectionstatechange = () => {
+      console.log(`[voice] iceConnectionState for ${peerId} → ${pc.iceConnectionState}`);
+    };
+
     pc.onconnectionstatechange = () => {
+      console.log(`[voice] connectionState for ${peerId} → ${pc.connectionState}`);
       if (pc.connectionState === 'connected')   setStatus('Voice connected');
       if (pc.connectionState === 'failed')       { setStatus('Voice failed — retrying…'); pc.restartIce(); }
       if (pc.connectionState === 'disconnected') setStatus('Peer disconnected');
@@ -181,7 +211,8 @@ export function useVoice(ws, code, myId) {
     streamRef.current.getAudioTracks().forEach(t => (t.enabled = !next));
     setMuted(next);
     setStatus(next ? 'Muted' : 'Mic active');
-  }, [muted]);
+    ws.send({ type: 'VOICE_STATE', voiceJoined: true, voiceMuted: next, code });
+  }, [muted, ws, code]);
 
   const joinVoice = useCallback(async () => {
     const ok = await ensureMic();
@@ -193,7 +224,12 @@ export function useVoice(ws, code, myId) {
     // resolves the case where they're doing the exact same thing back to
     // us at the same moment.
     peerIdsRef.current.forEach(peerId => callPeer(peerId));
-  }, [callPeer]);
+    // Let everyone's member-list indicator know we've joined voice — see
+    // messageTypes.js's VOICE_STATE comment for why this can't just be
+    // inferred from the WebRTC layer alone (a peer you're not yet
+    // connected to has no other way to know).
+    ws.send({ type: 'VOICE_STATE', voiceJoined: true, voiceMuted: false, code });
+  }, [callPeer, ws, code]);
 
   // Wire up WS events
   useEffect(() => {

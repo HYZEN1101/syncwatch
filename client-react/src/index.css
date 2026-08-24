@@ -722,6 +722,22 @@ button { font-family: var(--font-sans); font-weight: 500; }
   .theme-dropdown-anim, .theme-dropdown-anim.closing { animation: none; }
 }
 
+/* Join/leave toast bubbles — fades and rises in, holds, then the whole
+   stack just gets removed from the DOM when each toast's timer expires
+   (JoinLeaveToast.jsx) rather than needing a matching exit animation —
+   a missed exit fade is a much smaller loss here than for the theme
+   dropdown (this is a passive notification, not something mid-interaction). */
+.join-leave-toast {
+  animation: join-leave-toast-in 0.2s ease-out;
+}
+@keyframes join-leave-toast-in {
+  from { opacity: 0; transform: translateY(-8px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .join-leave-toast { animation: none; }
+}
+
 /* Random whimsical tidbits (fireworks/flowers/plushies/candy/food) that
    fade in, hold briefly, then fade back out. */
 .whimsy-sprite {

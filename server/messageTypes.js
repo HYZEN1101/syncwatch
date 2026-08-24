@@ -34,4 +34,13 @@ module.exports = {
   // ROOM_JOINED/ROOM_CREATED (see roomManager.js), the same way they pick
   // up streamUrl/chatHistory/lastVideoState.
   WHIMSY_SET: 'WHIMSY_SET',
+
+  // Voice presence — whether a peer has joined voice at all, and whether
+  // they're currently muted. Broadcast whenever either changes, and
+  // included per-peer in ROOM_JOINED/PEER_JOINED so PeerList.jsx can show
+  // a live mic/muted indicator next to each name without needing to infer
+  // it from the WebRTC layer directly (which a client has no visibility
+  // into for peers it isn't itself connected to, e.g. in a 3+ person room
+  // before everyone's mesh has fully formed).
+  VOICE_STATE: 'VOICE_STATE',
 };

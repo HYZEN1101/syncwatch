@@ -10,29 +10,20 @@ export function ChatPanel({ messages, sendMessage, onReact, whimsyEnabled }) {
   // comment below for why this isn't full threading).
   const [replyTo, setReplyTo] = useState(null);
   const logRef = useRef(null);
-  const hasScrolledOnceRef = useRef(false);
 
-  // Two different autoscroll behaviors, not one:
-  //  - On the very FIRST time this panel has anything to show (mount with
-  //    replayed history, or the first message ever), always jump straight
-  //    to the bottom — there's no "was I already at the bottom" question
-  //    yet, since there's no prior scroll position to have drifted from.
-  //    Without this, joining a room with existing chat history left the
-  //    panel sitting at the TOP of that history instead of the most
-  //    recent messages.
-  //  - On every message AFTER that, only auto-scroll if the person was
-  //    already near the bottom — so scrolling up to read older messages
-  //    doesn't get yanked back down by a new one arriving.
+  // Always scroll to the bottom on any change to the message list —
+  // including the initial mount/history-hydration case (a joining peer
+  // with existing chat history landing at the TOP, not the bottom, was
+  // the original gap this fixed). Previously only auto-scrolled on NEW
+  // messages if already within 80px of the bottom, meant to avoid
+  // yanking someone back down while reading older history — but that
+  // threshold-based check wasn't reliably triggering in practice, so
+  // simplified to just always scroll down, matching what was actually
+  // asked for.
   useEffect(() => {
     const log = logRef.current;
     if (!log || messages.length === 0) return;
-    if (!hasScrolledOnceRef.current) {
-      log.scrollTop = log.scrollHeight;
-      hasScrolledOnceRef.current = true;
-      return;
-    }
-    const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
-    if (atBottom) log.scrollTop = log.scrollHeight;
+    log.scrollTop = log.scrollHeight;
   }, [messages]);
 
   const submit = useCallback(() => {

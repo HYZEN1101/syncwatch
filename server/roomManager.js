@@ -1,7 +1,19 @@
 // Unambiguous alphabet — excludes 0/O and 1/I/L to avoid codes that are
 // hard to read aloud or copy correctly between friends.
 const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
-const GRACE_PERIOD_MS = 30000; // 30s — long enough to survive a debugger pause, tab switch, or brief network blip
+const GRACE_PERIOD_MS = 180000; // 3 minutes — was 30s. Bumped after a real
+// request for "room code shouldn't reset on host refresh/disconnect" (like
+// Zoom/Meet). Important limit this does NOT and CANNOT remove: each host
+// runs the server inside their OWN Electron process (electron/main.js's
+// startServer() → require('../server/index.js')) — there's no separate
+// always-on backend the way Zoom/Meet have. This grace period only covers
+// the host's APP STAYING RUNNING through a network interruption (a WiFi
+// blip, an ngrok tunnel restart, a laptop sleeping for a few minutes) — if
+// the host's app fully closes, even briefly, the room is gone immediately,
+// no matter how long this timer is, since nothing else is holding the room
+// state in memory. 3 minutes is a deliberate middle ground: long enough to
+// survive a real interruption, short enough that a genuinely abandoned
+// room doesn't linger holding memory indefinitely.
 
 function generateRoomCode(length = 6) {
   let code = '';
@@ -27,6 +39,8 @@ class RoomManager {
     ws.displayName = displayName;
     ws.role = 'host';
     ws.hasControl = false;
+    ws.voiceJoined = false; // voice presence, for PeerList.jsx's indicators
+    ws.voiceMuted  = false;
 
     this.rooms.set(code, {
       host: ws,
@@ -69,8 +83,17 @@ class RoomManager {
     // role === 'watcher' specifically so this can never accidentally
     // evict the host via a name collision.
     const stale = [...room.peers].find(p => p !== ws && p.role === 'watcher' && p.displayName === displayName);
+    let staleEvictedId = null;
     if (stale) {
+      staleEvictedId = stale.id;
       room.peers.delete(stale);
+      // Cleared before terminate() so this connection's OWN close handler
+      // (index.js) sees roomCode already null and skips broadcasting its
+      // own redundant PEER_LEFT — we already broadcast one synchronously
+      // above the caller (see index.js's staleEvictedId handling), and
+      // without this, both fire: harmless (PEER_LEFT is idempotent
+      // client-side), but a needless duplicate message.
+      stale.roomCode = null;
       try { stale.terminate ? stale.terminate() : stale.close(); } catch {}
     }
 
@@ -90,14 +113,23 @@ class RoomManager {
     ws.displayName = displayName;
     ws.role = 'watcher';
     ws.hasControl = false;
+    ws.voiceJoined = false;
+    ws.voiceMuted  = false;
     room.peers.add(ws);
 
     const peers = [...room.peers]
       .filter(p => p !== ws)
-      .map(p => ({ id: p.id, displayName: p.displayName, role: p.role }));
+      .map(p => ({ id: p.id, displayName: p.displayName, role: p.role, voiceJoined: !!p.voiceJoined, voiceMuted: !!p.voiceMuted }));
     return {
       ok: true,
       peers,
+      staleEvictedId,                      // let the caller broadcast PEER_LEFT for this
+                                            // BEFORE PEER_JOINED for the new connection —
+                                            // see the comment above `stale` for why
+                                            // relying solely on the terminated connection's
+                                            // own eventual close event left a window where
+                                            // other clients briefly saw BOTH the old and new
+                                            // entry for the same person at once.
       streamUrl: room.streamUrl,         // let the caller resend STREAM_URL
       chatHistory: room.chatHistory,     // let the caller replay recent chat
       lastVideoState: room.lastVideoState, // let the caller resume near the actual position
@@ -195,8 +227,14 @@ class RoomManager {
     // stale one was still "open" enough from the server's point of view
     // to receive a broadcast.
     const staleHost = room.host;
+    let staleEvictedId = null;
     if (staleHost && staleHost !== ws) {
+      staleEvictedId = staleHost.id;
       room.peers.delete(staleHost);
+      // See join()'s identical comment on this — avoids a redundant
+      // second PEER_LEFT broadcast when this connection's own close
+      // handler eventually fires too.
+      staleHost.roomCode = null;
       try { staleHost.terminate ? staleHost.terminate() : staleHost.close(); } catch {}
     }
 
@@ -210,9 +248,15 @@ class RoomManager {
     ws.displayName = displayName;
     ws.role = 'host';
     ws.hasControl = false;
+    // A reconnect means a fresh WebRTC/mic state too — the old connection's
+    // voice presence doesn't carry over (there's no live mic stream tied
+    // to this new `ws` yet). The client re-sends VOICE_STATE if it
+    // reacquires voice after reconnecting, same as anyone else joining.
+    ws.voiceJoined = false;
+    ws.voiceMuted  = false;
     room.host = ws;
     room.peers.add(ws);
-    return { ok: true, streamUrl: room.streamUrl, chatHistory: room.chatHistory, lastVideoState: room.lastVideoState, whimsyEnabled: room.whimsyEnabled };
+    return { ok: true, streamUrl: room.streamUrl, chatHistory: room.chatHistory, lastVideoState: room.lastVideoState, whimsyEnabled: room.whimsyEnabled, staleEvictedId };
   }
 
   get(code) {

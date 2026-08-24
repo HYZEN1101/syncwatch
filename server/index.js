@@ -119,6 +119,17 @@ function handle(ws, msg) {
               streamUrl: result.streamUrl, chatHistory: result.chatHistory, lastVideoState: result.lastVideoState,
               whimsyEnabled: result.whimsyEnabled,
             });
+            // Tell existing watchers the host's identity changed —
+            // previously nothing broadcast this at all, so a watcher's
+            // own peer list kept showing the OLD (now-dead) host entry
+            // indefinitely, with no new one ever appearing to replace it.
+            // PEER_LEFT for the old id first, THEN PEER_JOINED for the
+            // new one — both synchronous, in this exact order, so no
+            // other client can ever see both at once even briefly.
+            if (result.staleEvictedId) {
+              broadcast(msg.previousCode, { type: MSG.PEER_LEFT, peerId: result.staleEvictedId, displayName: msg.displayName });
+            }
+            broadcast(msg.previousCode, { type: MSG.PEER_JOINED, peerId: ws.id, displayName: msg.displayName, role: 'host', voiceJoined: false, voiceMuted: false }, ws);
             return;
           }
         }
@@ -149,7 +160,14 @@ function handle(ws, msg) {
         streamUrl: result.streamUrl, chatHistory: result.chatHistory, lastVideoState: result.lastVideoState,
         whimsyEnabled: result.whimsyEnabled,
       });
-      broadcast(code, { type: MSG.PEER_JOINED, peerId: ws.id, displayName: msg.displayName }, ws);
+      // Same ordering guarantee as the host-rejoin path above — evict the
+      // stale entry (if any) BEFORE announcing the new one, so no other
+      // client can ever observe both at once, even for a brief window
+      // while waiting on the stale connection's own eventual close event.
+      if (result.staleEvictedId) {
+        broadcast(code, { type: MSG.PEER_LEFT, peerId: result.staleEvictedId, displayName: msg.displayName });
+      }
+      broadcast(code, { type: MSG.PEER_JOINED, peerId: ws.id, displayName: msg.displayName, voiceJoined: false, voiceMuted: false }, ws);
       break;
     }
 
@@ -262,6 +280,18 @@ function handle(ws, msg) {
       // else's, rather than needing an optimistic-local-set-that-might-
       // disagree-with-the-echo scheme.
       broadcast(ws.roomCode, { type: MSG.WHIMSY_SET, enabled });
+      break;
+    }
+
+    case MSG.VOICE_STATE: {
+      if (!ws.roomCode) return;
+      ws.voiceJoined = !!msg.voiceJoined;
+      ws.voiceMuted  = !!msg.voiceMuted;
+      // Excludes the sender — unlike WHIMSY_SET, there IS a simple local
+      // echo here: the sender already knows their own state instantly
+      // from their own click (see useVoice.js), no round-trip needed to
+      // update their own indicator.
+      broadcast(ws.roomCode, { type: MSG.VOICE_STATE, peerId: ws.id, voiceJoined: ws.voiceJoined, voiceMuted: ws.voiceMuted }, ws);
       break;
     }
 

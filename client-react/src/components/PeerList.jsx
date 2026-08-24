@@ -1,40 +1,25 @@
-import { useState, useEffect } from 'react';
 import { session } from '../session';
+import { usePeers } from '../hooks/usePeers';
 
-export function PeerList({ ws, code, role, myId, initialPeers = [] }) {
-  // Seeded directly from the parent's captured ROOM_JOINED snapshot —
-  // see the comment in Room.jsx for why this can't safely be captured
-  // here via our own listener alone (mount-order race).
-  const [peers, setPeers] = useState(initialPeers);
+// myVoiceJoined/myVoiceMuted: this client's OWN voice status (from
+// useVoice.js, via Room.jsx) — shown next to the self row. Everyone
+// ELSE's voice status comes from usePeers() below, which tracks it from
+// server-relayed VOICE_STATE broadcasts; your own is already known
+// locally and doesn't need a round trip.
+export function PeerList({ ws, code, role, myId, initialPeers = [], myVoiceJoined = false, myVoiceMuted = false }) {
+  // Single source of truth for who's in the room — previously this
+  // component had its OWN separate, duplicated ROOM_JOINED/PEER_JOINED/
+  // PEER_LEFT listeners running independently of usePeers.js (which,
+  // until this fix, was dead code — never actually called anywhere).
+  // Having two independent places tracking "who's here" was the real
+  // cause of the reported "member doesn't get removed when they leave,
+  // duplicate entry on rejoin" bug: this component's own copy used a
+  // hardcoded, WRONG role string ('member' instead of 'watcher'/'host'),
+  // and receiving the same ROOM_JOINED/PEER_JOINED events through two
+  // independent effects created exactly the kind of inconsistent,
+  // stale-entry state that report described.
+  const { peers } = usePeers(ws, code, myId, initialPeers);
   const myName = session.get('sw_name') || 'You';
-
-  // If the parent's snapshot updates (e.g. arrives a tick after this
-  // component's first render), sync it in. Using the peers' identity
-  // (ids) as a guard avoids clobbering state we may have already
-  // updated via PEER_JOINED/PEER_LEFT in the meantime.
-  useEffect(() => {
-    if (initialPeers.length > 0) {
-      setPeers(prev => {
-        const prevIds = new Set(prev.map(p => p.id));
-        const initialIds = new Set(initialPeers.map(p => p.id));
-        const sameSet = prevIds.size === initialIds.size && [...prevIds].every(id => initialIds.has(id));
-        return sameSet ? prev : initialPeers;
-      });
-    }
-  }, [initialPeers]);
-
-  useEffect(() => {
-    // Defensive fallback only — in the normal flow Room.jsx already
-    // captured this via its own earlier-mounted listener and passed it
-    // down as initialPeers. Keeping this here costs nothing and covers
-    // any future refactor that might reintroduce the race.
-    const offJ  = ws.on('ROOM_JOINED',  msg => {
-      if ((msg.peers || []).length > 0) setPeers((msg.peers || []).map(p => ({ ...p })));
-    });
-    const offPJ = ws.on('PEER_JOINED',  msg => setPeers(prev=>[...prev,{id:msg.peerId,displayName:msg.displayName,role:'member'}]));
-    const offPL = ws.on('PEER_LEFT',    msg => setPeers(prev=>prev.filter(p=>p.id!==msg.peerId)));
-    return () => { offJ(); offPJ(); offPL(); };
-  }, [ws]);
 
   function Avatar({ name, isHost }) {
     const initials = (name||'?').slice(0,2).toUpperCase();
@@ -43,6 +28,24 @@ export function PeerList({ ws, code, role, myId, initialPeers = [] }) {
         {initials}
         <span className="online-dot" />
       </div>
+    );
+  }
+
+  // Mic icon: greyed/absent when not in voice at all, filled + primary
+  // color when in voice and unmuted, filled + error color with a
+  // "muted" glyph when in voice but muted. Nothing rendered at all if
+  // they've never joined voice — avoids cluttering the list with a
+  // permanently-greyed icon for people just watching without voice.
+  function VoiceIndicator({ joined, muted }) {
+    if (!joined) return null;
+    return (
+      <span
+        title={muted ? 'Muted' : 'In voice'}
+        className="material-symbols-outlined"
+        style={{ fontSize: 15, color: muted ? 'var(--color-error)' : 'var(--color-primary)', flexShrink: 0 }}
+      >
+        {muted ? 'mic_off' : 'mic'}
+      </span>
     );
   }
 
@@ -67,6 +70,7 @@ export function PeerList({ ws, code, role, myId, initialPeers = [] }) {
             <div style={{ fontSize:13, fontWeight:700, color:'var(--color-on-surface)', display:'flex', alignItems:'center', gap:5, overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}>
               {myName}
               <span style={{ color:'var(--color-secondary)', fontSize:11 }}>✦</span>
+              <VoiceIndicator joined={myVoiceJoined} muted={myVoiceMuted} />
             </div>
             {role==='host' && (
               <span style={{ fontSize:9, fontWeight:800, color:'var(--color-primary)', textTransform:'uppercase', letterSpacing:'0.08em' }}>Host</span>
@@ -77,7 +81,10 @@ export function PeerList({ ws, code, role, myId, initialPeers = [] }) {
           <div key={peer.id} style={{ display:'flex', alignItems:'center', gap:10 }}>
             <Avatar name={peer.displayName} isHost={peer.role==='host'} />
             <div style={{ flex:1, minWidth:0 }}>
-              <div style={{ fontSize:13, fontWeight:500, color:'var(--color-on-surface-variant)', overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}>{peer.displayName}</div>
+              <div style={{ fontSize:13, fontWeight:500, color:'var(--color-on-surface-variant)', display:'flex', alignItems:'center', gap:5, overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}>
+                <span style={{ overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}>{peer.displayName}</span>
+                <VoiceIndicator joined={peer.voiceJoined} muted={peer.voiceMuted} />
+              </div>
               {peer.role==='host' && (
                 <span style={{ fontSize:9, fontWeight:800, color:'var(--color-primary)', textTransform:'uppercase', letterSpacing:'0.08em' }}>Host</span>
               )}

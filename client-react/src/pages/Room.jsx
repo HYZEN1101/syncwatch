@@ -10,6 +10,7 @@ import { FloatingReactions } from '../components/FloatingReactions';
 import { ConfettiLayer } from '../components/ConfettiLayer';
 import { AmbientParticles } from '../components/AmbientParticles';
 import { WhimsySprites } from '../components/WhimsySprites';
+import { JoinLeaveToast } from '../components/JoinLeaveToast';
 import { useSync   } from '../hooks/useSync';
 import { useVoice  } from '../hooks/useVoice';
 import { useChat   } from '../hooks/useChat';
@@ -580,7 +581,7 @@ export function Room({ ws, onLeave }) {
             <span className="material-symbols-outlined" style={{ fontSize:15 }}>auto_awesome</span>
             Whimsy
           </button>
-          {isHost && whimsy.enabled && (
+          {whimsy.enabled && (
             <button id="tour-celebrate-btn" onClick={whimsy.triggerConfetti} title="Celebrate!"
               style={{ background:'none', border:'none', cursor:'pointer', display:'flex', padding:5, borderRadius:'50%', color:'var(--color-on-surface-variant)', transition:'all 0.15s' }}
               onMouseEnter={e=>{e.currentTarget.style.background='rgba(167,46,74,0.08)';e.currentTarget.style.color='var(--color-primary)';}}
@@ -804,11 +805,16 @@ export function Room({ ws, onLeave }) {
         <aside ref={sidebarRef} style={{ width:272, flexShrink:0, display:'flex', flexDirection:'column', overflow:'hidden', background:'var(--color-surface-container-low)', borderLeft:'1px solid rgba(222,191,194,0.25)', position:'relative' }}>
           {whimsy.enabled && <WhimsySprites />}
           {whimsy.enabled && <FloatingReactions bursts={whimsy.bursts} />}
-          <PeerList ws={ws} code={code} role={role} myId={myId} initialPeers={initialPeers} />
+          <PeerList ws={ws} code={code} role={role} myId={myId} initialPeers={initialPeers} myVoiceJoined={voice.micActive} myVoiceMuted={voice.muted} />
           <VoiceBar {...voice} />
           <ChatPanel messages={chat.messages} sendMessage={chat.sendMessage} onReact={whimsy.sendReaction} whimsyEnabled={whimsy.enabled} />
         </aside>
       </div>
+
+      {/* Not tied to Whimsy Mode — join/leave awareness is a general room
+          feature people want regardless of whether the cosmetic effects
+          are on, unlike FloatingReactions/WhimsySprites above. */}
+      <JoinLeaveToast ws={ws} />
 
       {showTour && (
         <HelpTour steps={tourSteps} onClose={() => setShowTour(false)} />
