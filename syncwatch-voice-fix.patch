@@ -1,0 +1,1481 @@
+From 8810111ec0b498833b9fdad3bb9d057834017052 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Thu, 10 Dec 2026 22:05:47 +0500
+Subject: [PATCH] fix: restore WebRTC voice chat and harden room reconnects
+
+Preserve room peer snapshots across lobby transitions; require explicit voice opt-in; deterministically negotiate peer connections, buffer ICE candidates, handle playback and clean up media. Add optional TURN fallback and bounded recovery.
+
+Prevent stale WebSocket reconnects and room events, restore voice after host reconnect, release room membership on leave, validate signaling, restrict media permissions and debug exposure, repair Vite signaling and packaged bridge assets.
+
+Add reproducible WebSocket and real Chromium audio regression tests plus setup and remaining audit notes.
+---
+ HANDOFF_VOICE_FIX.md                     |  50 +++
+ README.md                                |  59 +++
+ client-react/src/App.jsx                 |  18 +-
+ client-react/src/components/VoiceBar.jsx |   6 +-
+ client-react/src/hooks/usePeers.js       |  11 +-
+ client-react/src/hooks/useVoice.js       | 479 +++++++++++------------
+ client-react/src/pages/Lobby.jsx         |   1 +
+ client-react/src/pages/Room.jsx          |   3 +-
+ client-react/src/session.js              |   2 +-
+ client-react/src/ws.js                   |  89 +++--
+ client-react/vite.config.js              |   3 +-
+ electron/main.js                         |  34 +-
+ electron/playback.js                     |   5 +
+ package.json                             |   5 +-
+ server/index.js                          |  77 ++--
+ server/roomManager.js                    |  10 +-
+ tests/signaling.test.cjs                 |  79 ++++
+ tests/voice_browser.py                   |  81 ++++
+ tests/ws.test.cjs                        |  33 ++
+ 19 files changed, 706 insertions(+), 339 deletions(-)
+ create mode 100644 HANDOFF_VOICE_FIX.md
+ create mode 100644 tests/signaling.test.cjs
+ create mode 100644 tests/voice_browser.py
+ create mode 100644 tests/ws.test.cjs
+
+diff --git a/HANDOFF_VOICE_FIX.md b/HANDOFF_VOICE_FIX.md
+new file mode 100644
+index 0000000..6d29ae8
+--- /dev/null
++++ b/HANDOFF_VOICE_FIX.md
+@@ -0,0 +1,50 @@
++# Voice and reliability fix
++
++Base revision: 40cefd46c6267ad29e190041887963fba6396a57.
++
++## Fixed
++
++- The lobby consumed the initial room snapshot before the voice hook mounted.
++  WebSocket now stores an authoritative peer/voice snapshot across the transition.
++- Voice requires explicit opt-in from both peers. Only the lower peer ID offers;
++  signaling operations are serialized and early ICE candidates are buffered.
++- Remote media plays through explicit audio elements; a blocked playback can
++  retry on user click. Leave voice stops local tracks and closes everything.
++- Fresh connection IDs and peer lists are applied on room reconnect; current
++  microphone/mute state is re-advertised and audio connections are rebuilt.
++- STUN defaults remain, with host-configured optional TURN fallback.
++- Leaving the room sends LEAVE_ROOM; stale sockets cannot re-trigger reconnects
++  or replay outdated voice messages. Host reconnect keeps the original room
++  even with guests still in it. Vite development now proxies signaling.
++- Server validates voice relay messages, rejects relays to non-opted-in peers,
++  ignores malformed JSON payloads, and limits message size. Room debugging
++  exposure is opt-in.
++- Electron microphone permission is restricted to the trusted top-level local
++  app; playback pages are denied media capture. Packaged bridge assets included
++  and updater owner set to the repository owner.
++
++## Verified
++
++- npm test: signaling and socket lifecycle tests.
++- npm run build:client: production build.
++- Real Chromium with a synthetic mic on a local loopback connection:
++  both directions received audio RTP, remote playback advanced, opt-in worked,
++  mute/unmute worked, voice leave/rejoin worked, host socket reconnect retained
++  the room and recovered voice, room leave removed the audio.
++- Electron/Windows physical audio and actual cross-network TURN routing have
++  not been tested. Both clients must update; old signaling is incompatible.
++
++## Remaining audit items
++
++- The server still identifies returning people by display name, allowing
++  accidental duplicate-name eviction and an untrusted participant to claim a
++  known host name. Replace with opaque resume credentials/authentication.
++- Explicit host departure promotes another peer server-side, but the receiver's
++  UI does not yet fully support host-role handoff. Temporary disconnect is
++  handled by preserving host ownership instead.
++- Existing ESLint issues in unrelated UI and playback code remain; don't
++  suppress them wholesale.
++- Legacy static client files are not the active renderer; voice changes target
++  the React renderer served by the current server and Electron.
++- A host app shutdown still stops its embedded server and destroys its rooms.
++  Full persistence requires a separately hosted backend.
+diff --git a/README.md b/README.md
+index 214b31f..2c203f4 100644
+--- a/README.md
++++ b/README.md
+@@ -79,3 +79,62 @@ npm run electron:pack  # output in dist/
+ ## Firewall note
+ 
+ Port **3000** must be reachable on the host machine. Most home networks allow this automatically. Corporate or university networks may block it — use the internet tunnel in that case.
++
++## Voice chat (WebRTC)
++
++Both people must explicitly click **Join Voice**. The microphone stays off
++until that click. Click the mic again to mute/unmute, or **Leave voice** to
++release the microphone and disconnect all audio connections. All participants
++should run the same updated build; older builds use a different negotiation
++flow.
++
++The WebSocket connection (including an ngrok or localtunnel connection) only
++carries signaling and room presence. Audio travels directly between peers via
++WebRTC when possible. Some mobile, corporate, CGNAT or restrictive home
++networks cannot establish a direct route. The signaling tunnel does **not**
++relay the audio.
++
++For reliable cross-network fallback, obtain a TURN service (or run coturn on
++a publicly reachable server) and set these environment variables on the
++**host's** machine before starting SyncWatch from VS Code PowerShell:
++
++```powershell
++$env:TURN_URLS = "turn:your-turn-server.example:3478,turns:your-turn-server.example:5349"
++$env:TURN_USERNAME = "your-turn-user"
++$env:TURN_CREDENTIAL = "your-turn-credential"
++npm run electron:dev
++```
++
++Use your provider's actual URLs and credentials. Room members receive these
++credentials to establish their WebRTC connections; prefer limited-lifetime,
++scoped credentials, not a privileged service or account secret. Do not commit
++them. No TURN service is bundled or activated by default. TURN-relayed calls
++are not strictly peer-to-peer; relay availability depends on your provider.
++
++For browser mode, use HTTPS or localhost: plain HTTP LAN addresses may not
++expose the microphone API. Electron's normal localhost renderer is suitable.
++
++### Regression tests
++
++```bash
++npm test                 # WebSocket signaling and socket lifecycle
++npm run build:client      # production frontend build
++npm start                # run built web app at localhost:3000
++```
++
++Optional real Chromium audio smoke test, in a second terminal:
++
++```bash
++python -m pip install playwright
++python -m playwright install chromium
++python tests/voice_browser.py
++```
++
++The browser test uses a synthetic microphone, checks actual received audio RTP
++and playback time, verifies mute/leave/rejoin, and forces a host WebSocket
++reconnect while a guest stays in the room. It does not replace a physical
++microphone test on two separate Windows/Electron machines or a TURN relay test.
++
++For debugging, the room-list endpoint is disabled by default because it
++exposes room codes and display names. Set `SYNCWATCH_DEBUG_ROOMS=1` only
++in a trusted local development environment; don't expose it through a public tunnel.
+diff --git a/client-react/src/App.jsx b/client-react/src/App.jsx
+index 633deaa..91dc648 100644
+--- a/client-react/src/App.jsx
++++ b/client-react/src/App.jsx
+@@ -1,4 +1,4 @@
+-import { useState, useRef, useEffect } from 'react';
++import { useState, useEffect } from 'react';
+ import { SyncWatchWS } from './ws';
+ import { Lobby } from './pages/Lobby';
+ import { Room  } from './pages/Room';
+@@ -12,7 +12,7 @@ function defaultWsUrl() {
+   // In Electron, location.protocol is 'http:' and host is 'localhost:3000'
+   // In browser with ngrok, protocol is 'https:' so we use wss://
+   const proto = window.location.protocol === 'https:' ? 'wss://' : 'ws://';
+-  return proto + window.location.host;
++  return proto + window.location.host + (import.meta.env.DEV ? '/ws' : '');
+ }
+ 
+ export default function App() {
+@@ -42,18 +42,20 @@ export default function App() {
+   );
+ 
+   // Single WS instance for app lifetime — stored in a ref so it never re-creates
+-  const wsRef = useRef(null);
+-  if (!wsRef.current) {
+-    wsRef.current = new SyncWatchWS(defaultWsUrl());
+-  }
++  const [ws] = useState(() => new SyncWatchWS(defaultWsUrl(), false));
++  useEffect(() => {
++    ws.start();
++    return () => ws.close();
++  }, [ws]);
+ 
+   function handleJoined() { setPage('room'); }
+   function handleLeave()  {
++    ws.send({ type: 'LEAVE_ROOM' });
+     session.clear();
+     setPage('lobby');
+   }
+ 
+   return page === 'lobby'
+-    ? <Lobby ws={wsRef.current} onJoined={handleJoined} />
+-    : <Room  ws={wsRef.current} onLeave={handleLeave} />;
++    ? <Lobby ws={ws} onJoined={handleJoined} />
++    : <Room  ws={ws} onLeave={handleLeave} />;
+ }
+diff --git a/client-react/src/components/VoiceBar.jsx b/client-react/src/components/VoiceBar.jsx
+index 54d5580..6327993 100644
+--- a/client-react/src/components/VoiceBar.jsx
++++ b/client-react/src/components/VoiceBar.jsx
+@@ -1,4 +1,4 @@
+-export function VoiceBar({ micActive, muted, status, toggleMute, joinVoice }) {
++export function VoiceBar({ micActive, muted, status, toggleMute, joinVoice, joining, leaveVoice }) {
+   const isOff   = !micActive;
+   const isMuted = micActive && muted;
+ 
+@@ -17,6 +17,7 @@ export function VoiceBar({ micActive, muted, status, toggleMute, joinVoice }) {
+     }}>
+       <button
+         onClick={isOff ? joinVoice : toggleMute}
++        disabled={joining}
+         title={isOff ? 'Join voice chat' : isMuted ? 'Unmute' : 'Mute'}
+         style={{
+           width:38, height:38, borderRadius:'50%', border:'none',
+@@ -36,8 +37,9 @@ export function VoiceBar({ micActive, muted, status, toggleMute, joinVoice }) {
+         <div style={{ fontSize:10, fontWeight:800, letterSpacing:'0.07em', color:labelColor, textTransform:'uppercase' }}>
+           {label}
+         </div>
+-        <div style={{ fontSize:11, color:'var(--color-outline)', marginTop:2 }}>{status}</div>
++        <div style={{ fontSize:11, color:'var(--color-outline)', marginTop:2 }}>{joining ? 'Requesting microphone…' : status}</div>
+       </div>
++      {micActive && <button type="button" onClick={leaveVoice} title="Disconnect voice and release microphone" style={{ marginLeft: 'auto', cursor: 'pointer', color: 'var(--color-error)' }}>Leave voice</button>}
+     </div>
+   );
+ }
+diff --git a/client-react/src/hooks/usePeers.js b/client-react/src/hooks/usePeers.js
+index bbf575b..6de9107 100644
+--- a/client-react/src/hooks/usePeers.js
++++ b/client-react/src/hooks/usePeers.js
+@@ -9,7 +9,7 @@ import { useState, useEffect, useCallback } from 'react';
+ // exclusively from this hook's own listeners below, including on a
+ // reconnect, since ROOM_JOINED fires again there too.
+ export function usePeers(ws, code, myId, initialPeers = []) {
+-  const [peers,      setPeers]      = useState(initialPeers);  // { id, displayName, role, hasControl, voiceJoined, voiceMuted }
++  const [peers,      setPeers]      = useState(() => ws.roomSnapshot ? [...ws.roomSnapshot.peers.values()] : initialPeers);  // { id, displayName, role, hasControl, voiceJoined, voiceMuted }
+   const [controller, setController] = useState(null); // peerId of current controller
+ 
+   useEffect(() => {
+@@ -17,9 +17,12 @@ export function usePeers(ws, code, myId, initialPeers = []) {
+     // fires on every join AND every reconnect (both watcher and host), so
+     // it's what keeps this list accurate after a network blip without
+     // needing anything more clever.
+-    const offJoined = ws.on('ROOM_JOINED', (msg) => {
++    const joined = (msg) => {
+       setPeers((msg.peers || []).map(p => ({ ...p, hasControl: false, voiceJoined: !!p.voiceJoined, voiceMuted: !!p.voiceMuted })));
+-    });
++      setController(null);
++    };
++    const offJoined = ws.on('ROOM_JOINED', joined);
++    const offCreated = ws.on('ROOM_CREATED', joined);
+     const offPeerJoined = ws.on('PEER_JOINED', (msg) => {
+       setPeers(prev => {
+         // Guards against ever showing two rows for the same person. This
+@@ -59,7 +62,7 @@ export function usePeers(ws, code, myId, initialPeers = []) {
+       setPeers(prev => prev.map(p => p.id === msg.peerId ? { ...p, voiceJoined: !!msg.voiceJoined, voiceMuted: !!msg.voiceMuted } : p));
+     });
+ 
+-    return () => { offJoined(); offPeerJoined(); offPeerLeft(); offGrant(); offRevoke(); offVoiceState(); };
++    return () => { offJoined(); offCreated(); offPeerJoined(); offPeerLeft(); offGrant(); offRevoke(); offVoiceState(); };
+   }, [ws]);
+ 
+   const grantControl = useCallback((targetId) => {
+diff --git a/client-react/src/hooks/useVoice.js b/client-react/src/hooks/useVoice.js
+index 64f3a6f..357604f 100644
+--- a/client-react/src/hooks/useVoice.js
++++ b/client-react/src/hooks/useVoice.js
+@@ -1,261 +1,246 @@
+-import { useRef, useState, useEffect, useCallback } from 'react';
++import { useEffect, useRef, useState } from 'react';
+ 
+-const ICE = [
+-  { urls: 'stun:stun.l.google.com:19302'  },
+-  { urls: 'stun:stun1.l.google.com:19302' },
+-];
++const DEFAULT_ICE = [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }];
+ 
+-// myId: this client's own peer id (Room.jsx's `session.get('sw_id')`) —
+-// needed for the polite/impolite tie-break below. Without a stable id to
+-// compare, there'd be no deterministic way to decide which side backs off
+-// when both peers happen to send each other an offer at close to the same
+-// time (see handleSignal's own comment on this).
+-export function useVoice(ws, code, myId) {
+-  const pcs         = useRef({});        // peerId → RTCPeerConnection
+-  const streamRef   = useRef(null);
+-  // Everyone currently known to be in the room, tracked independently of
+-  // voice-join state — this is what makes joinVoice() below actually able
+-  // to call people who were already in the room before you clicked Join
+-  // Voice. Previously this hook had no concept of "who's here" at all; it
+-  // only ever reacted to a PEER_JOINED/ROOM_JOINED event happening to fire
+-  // AFTER mic access was already granted, which meant two people already
+-  // in the same room who both clicked "Join Voice" never actually called
+-  // each other — nothing in the old code ever initiated a connection to
+-  // someone already present. That was the actual root cause of voice
+-  // being "basically non-functional": mic access worked fine on its own
+-  // (see ensureMic's own diagnostics), but the connection to a peer that
+-  // makes that mic audible to anyone was never being established at all
+-  // in the realistic case.
+-  const peerIdsRef  = useRef(new Set());
++// Both users must explicitly join voice. The lower peer ID is the only
++// offerer, including for ICE restarts, so simultaneous joins cannot glare.
++export function useVoice(ws) {
++  const actions = useRef({});
+   const [micActive, setMicActive] = useState(false);
+-  const [muted,     setMuted]     = useState(false);
+-  const [status,    setStatus]    = useState('Click to join voice');
++  const [muted, setMuted] = useState(false);
++  const [status, setStatus] = useState('Click to join voice');
++  const [joining, setJoining] = useState(false);
+ 
+-  // -- Mic -----------------------------------------------------------------
+-  //
+-  // Distinguishes WHY getUserMedia failed instead of collapsing everything
+-  // into one generic "Mic denied" — this was previously a bare `catch {}`,
+-  // which is exactly why the "no mic rn" report (HANDOFF_ACTIVE_BUGS.md #3)
+-  // couldn't be diagnosed further: there was no way to tell permission-
+-  // denied apart from no-device-found, device-already-in-use, or the API
+-  // being unavailable at all. Testable solo — click "Join Voice" in your
+-  // own room; no peer needed since this all happens before any signaling.
+-  async function ensureMic() {
+-    if (streamRef.current) return true;
+-    if (!navigator.mediaDevices?.getUserMedia) {
+-      // Would mean the page isn't in a secure context (getUserMedia is
+-      // unavailable outside https/localhost) — shouldn't happen here since
+-      // the app always loads from http://localhost, but worth a distinct
+-      // message rather than falling through to a confusing generic one.
+-      setStatus('Mic unavailable (no getUserMedia API)');
+-      console.warn('[voice] navigator.mediaDevices.getUserMedia is unavailable in this context');
+-      return false;
++  useEffect(() => {
++    let disposed = false;
++    let stream = null;
++    let pending = false;
++    let isMuted = false;
++    const connections = new Map();
++    const send = (message) => ws.status === 'open' && ws.roomSnapshot &&
++      ws.send({ ...message, code: ws.roomSnapshot.code });
++    const signal = (id, payload) => send({ type: 'VOICE_SIGNAL', targetId: id, signal: payload });
++    const presence = () => send({ type: 'VOICE_STATE', voiceJoined: !!stream, voiceMuted: isMuted });
++    const current = (id, entry) => !disposed && connections.get(id) === entry;
++    const updateStatus = () => {
++      if (!stream || disposed) return;
++      const entries = [...connections.values()];
++      if (ws.status !== 'open' || !ws.roomSnapshot) setStatus('Voice waiting for room reconnect');
++      else if (entries.some(e => e.blocked)) setStatus('Audio blocked — click to enable playback');
++      else if (entries.some(e => e.timedOut || e.pc.connectionState === 'failed')) setStatus('Voice connection failed — TURN relay may be needed');
++      else if (entries.some(e => e.pc.connectionState === 'connected')) setStatus(isMuted ? 'Muted · voice connected' : 'Voice connected');
++      else if (entries.length) setStatus('Connecting voice…');
++      else setStatus(isMuted ? 'Muted · waiting for peers' : 'Mic active · waiting for peers');
++    };
++    function close(id) {
++      const e = connections.get(id);
++      if (!e) return;
++      connections.delete(id);
++      clearTimeout(e.retryTimer);
++      clearTimeout(e.deadline);
++      e.pc.ontrack = e.pc.onicecandidate = e.pc.onconnectionstatechange = null;
++      e.pc.close();
++      if (e.audio) { e.audio.srcObject = null; e.audio.remove(); }
++    }
++    function closeAll() { for (const id of connections.keys()) close(id); }
++    function enqueue(id, entry, work) {
++      entry.chain = entry.chain.then(async () => {
++        if (current(id, entry)) await work();
++      }).catch(err => {
++        if (current(id, entry)) {
++          console.warn('[voice] negotiation failed:', id, err);
++          setStatus('Voice negotiation failed — leave and rejoin voice');
++        }
++      });
++    }
++    function offer(id, e, restart = false) {
++      enqueue(id, e, async () => {
++        if (e.pc.signalingState !== 'stable') return;
++        await e.pc.setLocalDescription(await e.pc.createOffer(restart ? { iceRestart: true } : {}));
++        if (current(id, e)) signal(id, { type: 'offer', sdp: e.pc.localDescription });
++      });
++    }
++    function play(id, e) {
++      e.audio?.play().then(() => {
++        if (current(id, e)) { e.blocked = false; updateStatus(); }
++      }).catch(err => {
++        if (current(id, e)) {
++          e.blocked = true;
++          console.warn('[voice] playback blocked:', err);
++          updateStatus();
++        }
++      });
+     }
+-    try {
+-      streamRef.current = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+-      setMicActive(true);
+-      setStatus('Mic active');
+-      return true;
+-    } catch (err) {
+-      console.warn('[voice] getUserMedia failed:', err.name, err.message);
+-      const messages = {
+-        NotAllowedError:     'Mic permission denied — check the app/OS mic permission settings',
+-        NotFoundError:       'No microphone found on this device',
+-        NotReadableError:    'Mic is in use by another app',
+-        OverconstrainedError:'No mic matches the requested settings',
+-        SecurityError:       'Mic blocked — insecure context',
++    function create(id) {
++      const pc = new RTCPeerConnection({ iceServers: ws.roomSnapshot?.iceServers || DEFAULT_ICE });
++      const e = { pc, chain: Promise.resolve(), candidates: [], audio: null, blocked: false, retries: 0 };
++      connections.set(id, e);
++      // Some networks produce no ICE candidates at all and never transition
++      // to 'failed'. Give users a useful timeout instead of infinite connecting.
++      e.deadline = setTimeout(() => {
++        if (current(id, e) && pc.connectionState !== 'connected') {
++          e.timedOut = true;
++          updateStatus();
++        }
++      }, 20000);
++      stream.getAudioTracks().forEach(track => pc.addTrack(track, stream));
++      pc.onicecandidate = ({ candidate }) => {
++        if (candidate && current(id, e)) signal(id, { type: 'ice', candidate });
++      };
++      pc.ontrack = ({ streams, track }) => {
++        if (!current(id, e)) return;
++        if (!e.audio) {
++          e.audio = document.createElement('audio');
++          e.audio.autoplay = true;
++          e.audio.dataset.voicePeer = id;
++          document.body.appendChild(e.audio);
++        }
++        e.audio.srcObject = streams[0] || new MediaStream([track]);
++        play(id, e);
++      };
++      pc.onconnectionstatechange = () => {
++        if (!current(id, e)) return;
++        console.log('[voice]', id, pc.connectionState, pc.iceConnectionState);
++        if (pc.connectionState === 'connected') {
++          clearTimeout(e.retryTimer);
++          clearTimeout(e.deadline);
++          e.timedOut = false;
++          e.retries = 0;
++        }
++        if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
++          // Only the designated offerer restarts. Give temporary disconnects time to recover.
++          if (ws.roomSnapshot?.peerId < id && e.retries < 2) {
++            clearTimeout(e.retryTimer);
++            e.retryTimer = setTimeout(() => {
++              if (current(id, e) && pc.connectionState !== 'connected') {
++                e.retries++;
++                offer(id, e, true);
++              }
++            }, pc.connectionState === 'failed' ? 1000 : 5000);
++          }
++        }
++        updateStatus();
+       };
+-      setStatus(messages[err.name] || `Mic error: ${err.name || 'unknown'}`);
+-      return false;
++      return e;
+     }
+-  }
+-
+-  // -- Peer connection ------------------------------------------------------
+-  // Use a ref-wrapped factory so closures always see the latest stream
+-  const createPC = useCallback((peerId) => {
+-    if (pcs.current[peerId]) return pcs.current[peerId];
+-    const pc = new RTCPeerConnection({ iceServers: ICE });
+-    pcs.current[peerId] = pc;
+-
+-    // Add local tracks
+-    streamRef.current?.getTracks().forEach(t => pc.addTrack(t, streamRef.current));
+-
+-    // Remote audio — create element fresh, always clean up on track end
+-    pc.ontrack = (e) => {
+-      console.log(`[voice] ontrack from ${peerId} — ${e.streams[0]?.getTracks().length ?? 0} track(s)`);
+-      const audioId = `sw-audio-${peerId}`;
+-      let el = document.getElementById(audioId);
+-      if (!el) {
+-        el = document.createElement('audio');
+-        el.id = audioId;
+-        el.autoplay = true;
+-        el.muted = false; // explicit — never want a "silently defaults to muted" surprise
+-        el.volume = 1.0;
+-        document.body.appendChild(el);
++    function reconcile() {
++      const room = ws.roomSnapshot;
++      const peers = stream && room ? [...room.peers.values()].filter(p => p.voiceJoined && p.id !== room.peerId) : [];
++      const wanted = new Set(peers.map(p => p.id));
++      for (const id of connections.keys()) if (!wanted.has(id)) close(id);
++      for (const { id } of peers) {
++        if (!connections.has(id)) {
++          const e = create(id);
++          if (room.peerId < id) offer(id, e);
++        }
+       }
+-      el.srcObject = e.streams[0];
+-      // Relying on the `autoplay` ATTRIBUTE alone isn't reliable for an
+-      // element created and wired up dynamically via script — this is the
+-      // single most common "the connection succeeds but nobody hears
+-      // anything" cause in WebRTC apps generally. Calling play()
+-      // explicitly means any autoplay-policy block actually surfaces as a
+-      // rejected promise we can see and react to, instead of silently
+-      // never producing sound with zero trace of why.
+-      el.play().catch(err => {
+-        console.warn(`[voice] audio playback blocked for peer ${peerId}:`, err.name, err.message);
+-        setStatus('Voice connected, but playback blocked — click anywhere in the window');
+-        // Fallback: browsers that block an unprompted play() will still
+-        // allow one immediately after a genuine user gesture. Retry once
+-        // on the next click anywhere, rather than requiring the person to
+-        // find and click something voice-specific.
+-        const retry = () => { el.play().catch(() => {}); document.removeEventListener('click', retry); };
+-        document.addEventListener('click', retry, { once: true });
+-      });
+-      e.streams[0].getTracks().forEach(t => {
+-        t.onended = () => { el.remove(); };
++      updateStatus();
++    }
++    function receive({ fromId, signal: incoming }) {
++      if (!stream || !ws.roomSnapshot?.peers.get(fromId)?.voiceJoined || !incoming) return;
++      reconcile();
++      const e = connections.get(fromId);
++      if (!e) return;
++      enqueue(fromId, e, async () => {
++        const pc = e.pc;
++        if (incoming.type === 'ice') {
++          if (!pc.remoteDescription) e.candidates.push(incoming.candidate);
++          else await pc.addIceCandidate(incoming.candidate);
++          return;
++        }
++        const initiator = ws.roomSnapshot.peerId < fromId;
++        if (incoming.type === 'offer' && initiator) return;
++        if (incoming.type === 'answer' && (!initiator || pc.signalingState !== 'have-local-offer')) return;
++        if (!['offer', 'answer'].includes(incoming.type)) return;
++        await pc.setRemoteDescription(incoming.sdp);
++        for (const candidate of e.candidates.splice(0)) {
++          try { await pc.addIceCandidate(candidate); }
++          catch (err) { console.warn('[voice] ICE candidate rejected:', err); }
++        }
++        if (incoming.type === 'offer') {
++          await pc.setLocalDescription(await pc.createAnswer());
++          if (current(fromId, e)) signal(fromId, { type: 'answer', sdp: pc.localDescription });
++        }
+       });
++    }
++    function leave() {
++      closeAll();
++      stream?.getTracks().forEach(t => t.stop());
++      stream = null;
++      isMuted = false;
++      presence();
++      setMicActive(false);
++      setMuted(false);
++      setStatus('Click to join voice');
++    }
++    actions.current = {
++      async joinVoice() {
++        if (disposed || pending || stream) return;
++        if (!navigator.mediaDevices?.getUserMedia) {
++          setStatus('Microphone requires HTTPS or localhost');
++          return;
++        }
++        pending = true;
++        setJoining(true);
++        try {
++          const acquired = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
++          if (disposed) { acquired.getTracks().forEach(t => t.stop()); return; }
++          stream = acquired;
++          stream.getAudioTracks().forEach(t => t.addEventListener('ended', () => {
++            if (!disposed && stream === acquired) { leave(); setStatus('Microphone disconnected — join again'); }
++          }));
++          setMicActive(true);
++          presence();
++          reconcile();
++        } catch (err) {
++          if (!disposed) {
++            console.warn('[voice] mic error:', err);
++            setStatus(({ NotAllowedError: 'Microphone permission denied', NotFoundError: 'No microphone found', NotReadableError: 'Microphone unavailable' })[err.name] || 'Mic error: ' + err.name);
++          }
++        } finally {
++          pending = false;
++          if (!disposed) setJoining(false);
++        }
++      },
++      toggleMute() {
++        if (!stream) return;
++        isMuted = !isMuted;
++        stream.getAudioTracks().forEach(t => { t.enabled = !isMuted; });
++        setMuted(isMuted);
++        presence();
++        updateStatus();
++      },
++      leaveVoice: leave,
+     };
+-
+-    pc.onicecandidate = (e) => {
+-      if (e.candidate)
+-        ws.send({ type: 'VOICE_SIGNAL', targetId: peerId, code, signal: { type: 'ice', candidate: e.candidate } });
+-    };
+-
+-    // Logged separately from connectionState below — iceConnectionState is
+-    // finer-grained and can surface ICE-specific trouble (e.g. stuck in
+-    // 'checking', meaning candidates are being exchanged but never
+-    // pairing up successfully — common with strict NATs neither STUN
+-    // server here can help with) even in cases where connectionState's
+-    // own aggregate reporting lags or is ambiguous.
+-    pc.oniceconnectionstatechange = () => {
+-      console.log(`[voice] iceConnectionState for ${peerId} → ${pc.iceConnectionState}`);
+-    };
+-
+-    pc.onconnectionstatechange = () => {
+-      console.log(`[voice] connectionState for ${peerId} → ${pc.connectionState}`);
+-      if (pc.connectionState === 'connected')   setStatus('Voice connected');
+-      if (pc.connectionState === 'failed')       { setStatus('Voice failed — retrying…'); pc.restartIce(); }
+-      if (pc.connectionState === 'disconnected') setStatus('Peer disconnected');
++    const retryPlayback = () => {
++      for (const [id, e] of connections) if (e.blocked) play(id, e);
+     };
+-
+-    return pc;
+-  }, [ws, code]);
+-
+-  const callPeer = useCallback(async (peerId) => {
+-    if (!await ensureMic()) return;
+-    const pc    = createPC(peerId);
+-    const offer = await pc.createOffer();
+-    await pc.setLocalDescription(offer);
+-    ws.send({ type: 'VOICE_SIGNAL', targetId: peerId, code, signal: { type: 'offer', sdp: offer } });
+-  }, [ws, code, createPC]);
+-
+-  const handleSignal = useCallback(async (fromId, signal) => {
+-    if (signal.type === 'offer') {
+-      if (!await ensureMic()) return;
+-      // Perfect-negotiation glare handling: both sides calling each other
+-      // at close to the same time (the exact scenario joinVoice() below
+-      // now creates — everyone calls everyone they already know about)
+-      // means it's entirely possible we're ABOUT to receive an offer from
+-      // someone we ALSO just sent one to. Without handling this, both
+-      // connections would fight over the same RTCPeerConnection's
+-      // signaling state and one (or both) sides would throw / end up
+-      // stuck. The standard resolution: pick a deterministic "polite"
+-      // side (here, whoever's peer id sorts higher) who backs off — rolls
+-      // back their own outgoing offer and accepts the incoming one
+-      // instead — while the "impolite" side just ignores the incoming
+-      // offer entirely and keeps waiting for its own to be answered. Both
+-      // sides compare the same two ids, so they always agree on who's
+-      // which, with no coordination message needed.
+-      let pc = pcs.current[fromId];
+-      const haveCollision = pc && pc.signalingState !== 'stable';
+-      const polite = String(myId) > String(fromId);
+-      if (haveCollision && !polite) return; // impolite: ignore, keep our own offer in flight
+-
+-      if (!pc) pc = createPC(fromId);
+-      if (haveCollision) {
+-        // Polite side: abandon our own in-flight offer, accept theirs.
+-        await pc.setLocalDescription({ type: 'rollback' }).catch(() => {});
+-      }
+-      await pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
+-      const answer = await pc.createAnswer();
+-      await pc.setLocalDescription(answer);
+-      ws.send({ type: 'VOICE_SIGNAL', targetId: fromId, code, signal: { type: 'answer', sdp: answer } });
+-    } else if (signal.type === 'answer') {
+-      const pc = pcs.current[fromId];
+-      // Only valid to apply an answer while we're actually waiting on one
+-      // (we sent an offer and haven't gotten a response yet) — anything
+-      // else (already stable, or mid-rollback from the glare handling
+-      // above) means this answer arrived for an offer we've since
+-      // abandoned, and applying it would just throw.
+-      if (pc && pc.signalingState === 'have-local-offer') {
+-        await pc.setRemoteDescription(new RTCSessionDescription(signal.sdp)).catch(() => {});
+-      }
+-    } else if (signal.type === 'ice') {
+-      const pc = pcs.current[fromId];
+-      if (pc && pc.remoteDescription) {
+-        await pc.addIceCandidate(new RTCIceCandidate(signal.candidate)).catch(() => {});
++    document.addEventListener('click', retryPlayback);
++    const unsub = [
++      ws.on('VOICE_SIGNAL', receive),
++      ...['PEER_JOINED', 'PEER_LEFT', 'VOICE_STATE'].map(type => ws.on(type, reconcile)),
++      ...['ROOM_CREATED', 'ROOM_JOINED'].map(type => ws.on(type, () => {
++        closeAll();
++        if (stream) presence();
++        reconcile();
++      })),
++      ws.onStatus(state => { if (state !== 'open') { closeAll(); updateStatus(); } }, false),
++    ];
++    return () => {
++      disposed = true;
++      unsub.forEach(fn => fn());
++      document.removeEventListener('click', retryPlayback);
++      closeAll();
++      if (stream) {
++        stream.getTracks().forEach(t => t.stop());
++        stream = null;
++        presence();
+       }
+-    }
+-  }, [ws, code, createPC, myId]);
+-
+-  function disconnectPeer(peerId) {
+-    const pc = pcs.current[peerId];
+-    if (pc) { try { pc.close(); } catch {} delete pcs.current[peerId]; }
+-    // Clean up audio element
+-    document.getElementById(`sw-audio-${peerId}`)?.remove();
+-  }
+-
+-  const toggleMute = useCallback(async () => {
+-    if (!streamRef.current) { await ensureMic(); return; }
+-    const next = !muted;
+-    streamRef.current.getAudioTracks().forEach(t => (t.enabled = !next));
+-    setMuted(next);
+-    setStatus(next ? 'Muted' : 'Mic active');
+-    ws.send({ type: 'VOICE_STATE', voiceJoined: true, voiceMuted: next, code });
+-  }, [muted, ws, code]);
+-
+-  const joinVoice = useCallback(async () => {
+-    const ok = await ensureMic();
+-    if (!ok) return;
+-    // The actual fix: call everyone already known to be in the room, not
+-    // just wait for a future arrival. Safe to call all of them
+-    // unconditionally (rather than needing our own tie-break on the
+-    // calling side) because handleSignal's glare handling above already
+-    // resolves the case where they're doing the exact same thing back to
+-    // us at the same moment.
+-    peerIdsRef.current.forEach(peerId => callPeer(peerId));
+-    // Let everyone's member-list indicator know we've joined voice — see
+-    // messageTypes.js's VOICE_STATE comment for why this can't just be
+-    // inferred from the WebRTC layer alone (a peer you're not yet
+-    // connected to has no other way to know).
+-    ws.send({ type: 'VOICE_STATE', voiceJoined: true, voiceMuted: false, code });
+-  }, [callPeer, ws, code]);
+-
+-  // Wire up WS events
+-  useEffect(() => {
+-    const offSig  = ws.on('VOICE_SIGNAL', msg => handleSignal(msg.fromId, msg.signal));
+-    const offJoin = ws.on('PEER_JOINED',  msg => {
+-      peerIdsRef.current.add(msg.peerId);
+-      if (micActive) callPeer(msg.peerId);
+-    });
+-    const offLeft = ws.on('PEER_LEFT',    msg => {
+-      peerIdsRef.current.delete(msg.peerId);
+-      disconnectPeer(msg.peerId);
+-    });
+-    const offRoom = ws.on('ROOM_JOINED',  msg => {
+-      (msg.peers || []).forEach(p => {
+-        peerIdsRef.current.add(p.id);
+-        if (micActive) callPeer(p.id);
+-      });
+-    });
+-    return () => { offSig(); offJoin(); offLeft(); offRoom(); };
+-  }, [ws, micActive, callPeer, handleSignal]);
+-
+-  // Cleanup all peers on unmount
+-  useEffect(() => () => {
+-    Object.keys(pcs.current).forEach(disconnectPeer);
+-    streamRef.current?.getTracks().forEach(t => t.stop());
+-  }, []);
++    };
++  }, [ws]);
+ 
+-  return { micActive, muted, status, toggleMute, joinVoice };
++  return { micActive, muted, status, joining,
++    joinVoice: () => actions.current.joinVoice?.(),
++    toggleMute: () => actions.current.toggleMute?.(),
++    leaveVoice: () => actions.current.leaveVoice?.() };
+ }
+diff --git a/client-react/src/pages/Lobby.jsx b/client-react/src/pages/Lobby.jsx
+index 980c80e..2b66fda 100644
+--- a/client-react/src/pages/Lobby.jsx
++++ b/client-react/src/pages/Lobby.jsx
+@@ -112,6 +112,7 @@ export function Lobby({ ws, onJoined }) {
+       // On a rejoin-as-host (e.g. refresh), the server replays the
+       // room's current stream + recent chat — persist it the same way
+       // we do for watchers below, so Room.jsx can restore it on mount.
++      session.set('sw_initial_peers', JSON.stringify(msg.peers || []));
+       session.set('sw_initial_stream_url', msg.streamUrl || '');
+       session.set('sw_initial_chat', JSON.stringify(msg.chatHistory || []));
+       session.set('sw_initial_video_state', JSON.stringify(msg.lastVideoState || null));
+diff --git a/client-react/src/pages/Room.jsx b/client-react/src/pages/Room.jsx
+index 4a3f2d1..ace9836 100644
+--- a/client-react/src/pages/Room.jsx
++++ b/client-react/src/pages/Room.jsx
+@@ -152,6 +152,7 @@ export function Room({ ws, onLeave }) {
+         setTimeout(() => setCodeChanged(false), 8000);
+       }
+       setCode(msg.code);
++      setInitialPeers(msg.peers || []);
+       session.set('sw_code', msg.code);
+       session.set('sw_id', msg.peerId);
+       ws._joinedOnThisConnection = true;
+@@ -259,7 +260,7 @@ export function Room({ ws, onLeave }) {
+     if (url) { try { setStreamHostname(new URL(url).hostname); } catch {} }
+     checkBridgeRef.current?.();
+   });
+-  const voice = useVoice(ws, code, myId);
++  const voice = useVoice(ws);
+   const chat  = useChat(ws, code, initialChat);
+   const whimsy = useWhimsy(ws, code);
+ 
+diff --git a/client-react/src/session.js b/client-react/src/session.js
+index c0a648b..b6a448e 100644
+--- a/client-react/src/session.js
++++ b/client-react/src/session.js
+@@ -21,7 +21,7 @@ export const session = {
+   set(key, value) { sessionStorage.setItem(key, value); },
+   remove(key)     { sessionStorage.removeItem(key); },
+   clear() {
+-    ['sw_role','sw_code','sw_id','sw_name','sw_server','sw_initial_peers','sw_initial_stream_url','sw_initial_chat'].forEach(k => sessionStorage.removeItem(k));
++    ['sw_role','sw_code','sw_id','sw_name','sw_server','sw_initial_peers','sw_initial_stream_url','sw_initial_chat','sw_initial_video_state'].forEach(k => sessionStorage.removeItem(k));
+   },
+ };
+ 
+diff --git a/client-react/src/ws.js b/client-react/src/ws.js
+index 67d1666..14d5ae7 100644
+--- a/client-react/src/ws.js
++++ b/client-react/src/ws.js
+@@ -1,52 +1,86 @@
+ export class SyncWatchWS {
+-  constructor(url) {
+-    this._url       = url;
+-    this._handlers  = {};
+-    this._queue     = [];
+-    this._ws        = null;
+-    this._status    = 'connecting';
++  constructor(url, autoConnect = true) {
++    this._url = url;
++    this._handlers = {};
++    this._queue = [];
++    this._ws = null;
++    this._status = 'connecting';
+     this._statusCbs = [];
+-    this._connect();
++    this._timer = null;
++    this.roomSnapshot = null;
++    if (autoConnect) this._connect();
+   }
+ 
++  start() { if (!this._ws) this._connect(); }
++
+   _connect() {
++    clearTimeout(this._timer);
+     this._setStatus('connecting');
+-    try {
+-      this._ws = new WebSocket(this._url);
+-    } catch {
+-      setTimeout(() => this._connect(), 3000);
+-      return;
+-    }
+-    this._ws.onopen = () => {
++    let socket;
++    try { socket = new WebSocket(this._url); }
++    catch { this._timer = setTimeout(() => this._connect(), 3000); return; }
++    this._ws = socket;
++    socket.onopen = () => {
++      if (this._ws !== socket) return;
+       this._setStatus('open');
+-      this._queue.forEach(m => this._ws.send(m));
+-      this._queue = [];
++      this._queue.splice(0).forEach(m => socket.send(m));
+     };
+-    this._ws.onmessage = (e) => {
++    socket.onmessage = (e) => {
++      if (this._ws !== socket) return;
+       let msg; try { msg = JSON.parse(e.data); } catch { return; }
++      this._updateRoom(msg);
+       (this._handlers[msg.type] || []).forEach(fn => fn(msg));
+     };
+-    this._ws.onclose = () => { this._setStatus('closed'); setTimeout(() => this._connect(), 2000); };
+-    this._ws.onerror = () => {};
++    socket.onclose = () => {
++      if (this._ws !== socket) return;
++      this._resetRoom();
++      this._setStatus('closed');
++      this._timer = setTimeout(() => this._connect(), 2000);
++    };
++    socket.onerror = () => {};
++  }
++
++  _resetRoom() {
++    this.roomSnapshot = null;
++    this._joinedOnThisConnection = false;
++  }
++
++  // Maintain the live snapshot even between Lobby unmount and Room mount.
++  _updateRoom(msg) {
++    if (msg.type === 'ROOM_JOINED' || msg.type === 'ROOM_CREATED') {
++      this.roomSnapshot = { code: msg.code, peerId: msg.peerId, iceServers: msg.iceServers,
++        peers: new Map((msg.peers || []).map(p => [p.id, p])) };
++    } else if (this.roomSnapshot) {
++      const peers = this.roomSnapshot.peers;
++      if (msg.type === 'PEER_JOINED') peers.set(msg.peerId, { ...msg, id: msg.peerId });
++      if (msg.type === 'PEER_LEFT') peers.delete(msg.peerId);
++      if (msg.type === 'VOICE_STATE' && peers.has(msg.peerId)) {
++        Object.assign(peers.get(msg.peerId), { voiceJoined: msg.voiceJoined, voiceMuted: msg.voiceMuted });
++      }
++    }
+   }
+ 
+   reconnect(newUrl) {
+     if (newUrl) this._url = newUrl;
+-    try { this._ws?.close(); } catch {}
++    this.close();
+     this._connect();
+   }
+ 
++  close() {
++    clearTimeout(this._timer);
++    const old = this._ws;
++    this._ws = null;
++    this._queue = [];
++    this._resetRoom();
++    old?.close();
++    this._setStatus('closed');
++  }
++
+   _setStatus(s) {
+     this._status = s;
+     this._statusCbs.forEach(fn => fn(s));
+   }
+ 
+-  /**
+-   * Subscribe to connection status changes.
+-   * @param fn       callback(status: 'connecting'|'open'|'closed')
+-   * @param immediate if true (default), call fn immediately with current status.
+-   *                  Pass false in Room so we don't double-trigger joins.
+-   */
+   onStatus(fn, immediate = true) {
+     this._statusCbs.push(fn);
+     if (immediate) fn(this._status);
+@@ -62,7 +96,8 @@ export class SyncWatchWS {
+   send(obj) {
+     const str = JSON.stringify(obj);
+     if (this._ws?.readyState === WebSocket.OPEN) this._ws.send(str);
+-    else this._queue.push(str);
++    else if (['CREATE_ROOM', 'JOIN_ROOM'].includes(obj.type)) this._queue.push(str);
++    if (obj.type === 'LEAVE_ROOM') { this._queue = []; this._resetRoom(); }
+   }
+ 
+   get status() { return this._status; }
+diff --git a/client-react/vite.config.js b/client-react/vite.config.js
+index 61e6daf..2a1ddb5 100644
+--- a/client-react/vite.config.js
++++ b/client-react/vite.config.js
+@@ -14,7 +14,8 @@ export default defineConfig({
+   },
+   server: {
+     proxy: {
+-      '/_syncwatch': 'http://localhost:3000',
++      '/ws': { target: 'ws://127.0.0.1:3000', ws: true },
++      '/_syncwatch': 'http://127.0.0.1:3000',
+     },
+   },
+ });
+diff --git a/electron/main.js b/electron/main.js
+index 6c06730..a33e5e7 100644
+--- a/electron/main.js
++++ b/electron/main.js
+@@ -285,27 +285,21 @@ app.whenReady().then(async () => {
+     }
+   );
+ 
+-  // Voice chat's mic access (useVoice.js's getUserMedia call) depends on
+-  // Electron actually approving the browser permission prompt. Electron
+-  // currently auto-approves permission requests when no handler is
+-  // registered at all — but its own docs mark that as legacy behavior
+-  // "that will be removed in a future release," so relying on it silently
+-  // is fragile. Making it explicit here means mic access keeps working
+-  // regardless of what that default becomes, and gives a single place to
+-  // look if mic permission is ever the suspected cause of the still-open
+-  // "no mic" report (see HANDOFF_ACTIVE_BUGS.md #3) — this doesn't fix
+-  // that bug (still needs real symptom details), but rules out "Electron
+-  // silently blocked the permission prompt" as a possible cause of it,
+-  // and is fully testable solo (click "Join Voice" in your own room, no
+-  // peer required, since ensureMic() runs the same way either way).
+-  // Scoped to session.defaultSession (the main window's own session) only
+-  // — NOT the playback view's 'persist:playback' session (electron/
+-  // playback.js), since that renders arbitrary third-party streaming
+-  // sites that have no business requesting the mic at all.
+-  session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
+-    callback(true); // preserves the previous default-allow behavior, just explicitly
++  // Only the trusted local app's top-level renderer may use the mic.
++  // Never grant access to embedded streaming frames or arbitrary pages.
++  const appOrigin = `http://localhost:${PORT}`;
++  const trusted = (contents, details) => contents === mainWindow?.webContents &&
++    details.isMainFrame && details.requestingUrl?.startsWith(appOrigin + '/');
++  session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) => {
++    const audioOnly = permission === 'media' && details.mediaTypes?.length > 0 &&
++      details.mediaTypes.every(type => type === 'audio');
++    callback(trusted(contents, details) && (audioOnly || ['fullscreen', 'clipboard-sanitized-write'].includes(permission)));
++  });
++  session.defaultSession.setPermissionCheckHandler((contents, permission, origin, details) => {
++    const audioOnly = permission === 'media' && details.mediaType === 'audio';
++    return contents === mainWindow?.webContents && details.isMainFrame &&
++      origin === appOrigin && (audioOnly || ['fullscreen', 'clipboard-sanitized-write'].includes(permission));
+   });
+-  session.defaultSession.setPermissionCheckHandler(() => true);
+ 
+   try {
+     startServer();
+diff --git a/electron/playback.js b/electron/playback.js
+index 020d3cb..59d6520 100644
+--- a/electron/playback.js
++++ b/electron/playback.js
+@@ -357,6 +357,11 @@ function createPlaybackController(win) {
+       partition: 'persist:playback',
+     },
+   });
++  // Third-party movie pages must not acquire a camera/microphone.
++  view.webContents.session.setPermissionRequestHandler((_contents, permission, callback) => {
++    callback(!['media', 'display-capture'].includes(permission));
++  });
++  view.webContents.session.setPermissionCheckHandler((_contents, permission) => permission !== 'media');
+   win.contentView.addChildView(view);
+   // Starts collapsed — Player.jsx's ResizeObserver reports the real bounds
+   // once the placeholder element it tracks actually mounts and has a size.
+diff --git a/package.json b/package.json
+index 8b61840..0ffbe50 100644
+--- a/package.json
++++ b/package.json
+@@ -5,6 +5,7 @@
+   "main": "electron/main.js",
+   "scripts": {
+     "start":         "node server/index.js",
++    "test":          "node --test tests/*.test.cjs",
+     "dev:server":    "nodemon server/index.js",
+     "dev:client":    "cd client-react && npm run dev",
+     "build:client":  "cd client-react && npm run build",
+@@ -34,7 +35,7 @@
+     "publish": [
+       {
+         "provider": "github",
+-        "owner":    "YOUR_GITHUB_USERNAME_HERE",
++        "owner":    "HYZEN1101",
+         "repo":     "syncwatch"
+       }
+     ],
+@@ -42,6 +43,8 @@
+       "electron/**/*",
+       "server/**/*",
+       "client-react/dist/**/*",
++      "client/install-bridge.html",
++      "client/syncwatch-bridge.user.js",
+       "node_modules/**/*",
+       "!node_modules/.cache"
+     ],
+diff --git a/server/index.js b/server/index.js
+index f1ae205..fbd0c85 100644
+--- a/server/index.js
++++ b/server/index.js
+@@ -19,6 +19,7 @@ app.get('/_syncwatch/config', (_req, res) => res.json(publicConfig));
+ // you believe is the same room, you have two separate server processes —
+ // not a code bug.
+ app.get('/_syncwatch/rooms', (_req, res) => {
++  if (process.env.SYNCWATCH_DEBUG_ROOMS !== '1') return res.sendStatus(404);
+   const snapshot = [...rooms.rooms.entries()].map(([code, room]) => ({
+     code,
+     peerCount: room.peers.size,
+@@ -28,9 +29,36 @@ app.get('/_syncwatch/rooms', (_req, res) => {
+ });
+ 
+ const server = http.createServer(app);
+-const wss    = new WebSocketServer({ server });
++const wss    = new WebSocketServer({ server, maxPayload: 128 * 1024 });
+ const rooms  = new RoomManager();
+ 
++// STUN discovers direct routes; TURN is optional for networks that cannot
++// establish a direct connection. These credentials are sent to room members.
++const iceServers = [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }];
++if (process.env.TURN_URLS && process.env.TURN_USERNAME && process.env.TURN_CREDENTIAL) {
++  iceServers.push({
++    urls: process.env.TURN_URLS.split(',').map(url => url.trim()).filter(url => /^turns?:/.test(url)),
++    username: process.env.TURN_USERNAME,
++    credential: process.env.TURN_CREDENTIAL,
++  });
++  if (!iceServers.at(-1).urls.length) iceServers.pop();
++}
++
++function roomPeers(code, ws) {
++  return [...rooms.get(code).peers].filter(p => p !== ws).map(p => ({
++    id: p.id, displayName: p.displayName, role: p.role,
++    voiceJoined: !!p.voiceJoined, voiceMuted: !!p.voiceMuted,
++  }));
++}
++
++function leaveRoom(ws, preserveHost = false) {
++  const code = ws.roomCode;
++  if (!code) return;
++  broadcast(code, { type: MSG.PEER_LEFT, peerId: ws.id, displayName: ws.displayName }, ws);
++  rooms.leave(code, ws, preserveHost);
++  ws.roomCode = null;
++}
++
+ function send(ws, obj) {
+   if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(obj));
+ }
+@@ -51,14 +79,11 @@ wss.on('connection', (ws) => {
+   ws.on('message', (raw) => {
+     let msg;
+     try { msg = JSON.parse(raw); } catch { return; }
+-    handle(ws, msg);
++    if (msg && typeof msg === 'object' && !Array.isArray(msg)) handle(ws, msg);
+   });
+ 
+   ws.on('close', () => {
+-    if (ws.roomCode) {
+-      broadcast(ws.roomCode, { type: MSG.PEER_LEFT, peerId: ws.id, displayName: ws.displayName }, ws);
+-      rooms.leave(ws.roomCode, ws);
+-    }
++    leaveRoom(ws, true);
+   });
+ });
+ 
+@@ -97,12 +122,21 @@ const heartbeatInterval = setInterval(() => {
+     ws.ping();
+   });
+ }, HEARTBEAT_MS);
++heartbeatInterval.unref();
+ wss.on('close', () => clearInterval(heartbeatInterval));
+ 
+ function handle(ws, msg) {
+   switch (msg.type) {
+ 
+     case MSG.CREATE_ROOM: {
++      if (typeof msg.displayName !== 'string' || !msg.displayName.trim()) return send(ws, { type: MSG.ERROR, reason: 'Name required.' });
++      if (ws.roomCode && ws.roomCode === msg.previousCode && ws.role === 'host') {
++        const room = rooms.get(ws.roomCode);
++        send(ws, { type: MSG.ROOM_CREATED, code: ws.roomCode, peerId: ws.id, role: 'host', peers: roomPeers(ws.roomCode, ws), iceServers,
++          streamUrl: room.streamUrl, chatHistory: room.chatHistory, lastVideoState: room.lastVideoState, whimsyEnabled: room.whimsyEnabled });
++        return;
++      }
++      if (ws.roomCode) leaveRoom(ws);
+       // RECONNECT/REFRESH PATH: if this client previously hosted a room
+       // and that room still exists (within its grace period — e.g. the
+       // tab got paused in DevTools, or the page was simply refreshed),
+@@ -115,7 +149,7 @@ function handle(ws, msg) {
+           const result = rooms.rejoinAsHost(msg.previousCode, ws, msg.displayName);
+           if (result.ok) {
+             send(ws, {
+-              type: MSG.ROOM_CREATED, code: msg.previousCode, peerId: ws.id, role: 'host', rejoined: true,
++              type: MSG.ROOM_CREATED, code: msg.previousCode, peerId: ws.id, role: 'host', rejoined: true, peers: roomPeers(msg.previousCode, ws), iceServers,
+               streamUrl: result.streamUrl, chatHistory: result.chatHistory, lastVideoState: result.lastVideoState,
+               whimsyEnabled: result.whimsyEnabled,
+             });
+@@ -135,24 +169,24 @@ function handle(ws, msg) {
+         }
+       }
+ 
+-      if (ws.roomCode) rooms.leave(ws.roomCode, ws);
+       // whimsyEnabled seeds the room's starting state from whoever creates
+       // it — see roomManager.js's create() and messageTypes.js's
+       // WHIMSY_SET comment. Defaults to false (via roomManager's own
+       // default param) if the client didn't send one at all.
+       const code = rooms.create(ws, msg.displayName, !!msg.whimsyEnabled);
+-      send(ws, { type: MSG.ROOM_CREATED, code, peerId: ws.id, role: 'host', whimsyEnabled: !!msg.whimsyEnabled });
++      send(ws, { type: MSG.ROOM_CREATED, code, peerId: ws.id, role: 'host', peers: [], iceServers, whimsyEnabled: !!msg.whimsyEnabled });
+       break;
+     }
+ 
+     case MSG.JOIN_ROOM: {
++      if (typeof msg.displayName !== 'string' || !msg.displayName.trim()) return send(ws, { type: MSG.ERROR, reason: 'Name required.' });
+       const code = String(msg.code || '').trim().toUpperCase().slice(0, 6);
+       if (!code) { send(ws, { type: MSG.ERROR, reason: 'Invalid room code.' }); return; }
+-      if (ws.roomCode) rooms.leave(ws.roomCode, ws);
++      if (ws.roomCode) leaveRoom(ws);
+       const result = rooms.join(code, ws, msg.displayName);
+       if (!result.ok) { send(ws, { type: MSG.ERROR, reason: result.reason }); return; }
+       send(ws, {
+-        type: MSG.ROOM_JOINED, code, peerId: ws.id, role: 'watcher', peers: result.peers,
++        type: MSG.ROOM_JOINED, code, peerId: ws.id, role: 'watcher', peers: result.peers, iceServers,
+         // Bring a (re)joining peer up to speed automatically — this is
+         // what makes a watcher's page refresh actually recoverable: they
+         // get the current movie URL, recent chat, and last known playback
+@@ -172,11 +206,7 @@ function handle(ws, msg) {
+     }
+ 
+     case MSG.LEAVE_ROOM: {
+-      if (ws.roomCode) {
+-        broadcast(ws.roomCode, { type: MSG.PEER_LEFT, peerId: ws.id, displayName: ws.displayName }, ws);
+-        rooms.leave(ws.roomCode, ws);
+-        ws.roomCode = null;
+-      }
++      leaveRoom(ws);
+       break;
+     }
+ 
+@@ -207,10 +237,13 @@ function handle(ws, msg) {
+     }
+ 
+     case MSG.VOICE_SIGNAL: {
+-      if (!ws.roomCode) return;
++      if (!ws.roomCode || !ws.voiceJoined) return;
+       const room = rooms.get(ws.roomCode);
+-      if (!room) return;
+-      const target = [...room.peers].find(p => p.id === msg.targetId);
++      const signal = msg.signal;
++      if (!room?.peers.has(ws) || !signal || !['offer', 'answer', 'ice'].includes(signal.type)) return;
++      if (signal.type === 'ice' ? !signal.candidate || typeof signal.candidate.candidate !== 'string' :
++          signal.sdp?.type !== signal.type || typeof signal.sdp.sdp !== 'string') return;
++      const target = [...room.peers].find(p => p.id === msg.targetId && p !== ws && p.voiceJoined);
+       if (target) send(target, {
+         type:     MSG.VOICE_SIGNAL,
+         signal:   msg.signal,
+@@ -286,7 +319,7 @@ function handle(ws, msg) {
+     case MSG.VOICE_STATE: {
+       if (!ws.roomCode) return;
+       ws.voiceJoined = !!msg.voiceJoined;
+-      ws.voiceMuted  = !!msg.voiceMuted;
++      ws.voiceMuted  = ws.voiceJoined && !!msg.voiceMuted;
+       // Excludes the sender — unlike WHIMSY_SET, there IS a simple local
+       // echo here: the sender already knows their own state instantly
+       // from their own click (see useVoice.js), no round-trip needed to
+@@ -347,7 +380,7 @@ async function start() {
+     });
+   });
+   console.log(`\n✅  SyncWatch server → http://localhost:${PORT}  (pid ${process.pid})`);
+-  console.log(`💡  Empty rooms are kept alive for 30s before deletion, so a`);
++  console.log(`💡  Empty rooms are kept alive for 3 minutes before deletion, so a`);
+   console.log(`    brief disconnect (DevTools pause, tab switch, network blip)`);
+   console.log(`    won't destroy your room.`);
+   console.log(`    If two browser windows can't see each other despite the same`);
+@@ -374,4 +407,4 @@ if (require.main === module || process.versions.electron) {
+   start().catch(err => { console.error('Server error:', err); process.exit(1); });
+ }
+ 
+-module.exports = { broadcast, send, server, rooms };
++module.exports = { broadcast, send, server, rooms, wss };
+diff --git a/server/roomManager.js b/server/roomManager.js
+index 06dc404..ba8e0bf 100644
+--- a/server/roomManager.js
++++ b/server/roomManager.js
+@@ -171,7 +171,7 @@ class RoomManager {
+     }
+   }
+ 
+-  leave(code, ws) {
++  leave(code, ws, preserveHost = false) {
+     const room = this.rooms.get(code);
+     if (!room) return;
+     room.peers.delete(ws);
+@@ -195,11 +195,12 @@ class RoomManager {
+           this.rooms.delete(code);
+         }
+       }, GRACE_PERIOD_MS);
++      room.emptyTimer.unref?.();
+       return;
+     }
+ 
+-    // If host left but others remain, promote the next peer immediately
+-    if (room.host === ws) {
++    // A disconnected host can resume its room; only an explicit leave transfers ownership.
++    if (room.host === ws && !preserveHost) {
+       room.host = [...room.peers][0];
+       room.host.role = 'host';
+     }
+@@ -229,8 +230,7 @@ class RoomManager {
+     const staleHost = room.host;
+     let staleEvictedId = null;
+     if (staleHost && staleHost !== ws) {
+-      staleEvictedId = staleHost.id;
+-      room.peers.delete(staleHost);
++      if (room.peers.delete(staleHost)) staleEvictedId = staleHost.id;
+       // See join()'s identical comment on this — avoids a redundant
+       // second PEER_LEFT broadcast when this connection's own close
+       // handler eventually fires too.
+diff --git a/tests/signaling.test.cjs b/tests/signaling.test.cjs
+new file mode 100644
+index 0000000..7cfd742
+--- /dev/null
++++ b/tests/signaling.test.cjs
+@@ -0,0 +1,79 @@
++const { test } = require('node:test');
++const assert = require('node:assert/strict');
++const { WebSocket } = require('ws');
++const { server, rooms, wss } = require('../server');
++
++function connect(url) {
++  const ws = new WebSocket(url);
++  const inbox = [];
++  ws.on('message', raw => inbox.push(JSON.parse(raw)));
++  const wait = async (type, predicate = () => true) => {
++    for (let i = 0; i < 200; i++) {
++      const index = inbox.findIndex(m => m.type === type && predicate(m));
++      if (index !== -1) return inbox.splice(index, 1)[0];
++      await new Promise(r => setTimeout(r, 10));
++    }
++    throw new Error('Timed out waiting for ' + type);
++  };
++  return new Promise((resolve, reject) => {
++    ws.once('open', () => resolve({ ws, inbox, wait, send: msg => ws.send(JSON.stringify(msg)) }));
++    ws.once('error', reject);
++  });
++}
++
++test('real WebSocket room snapshots, opt-in signaling, mute and leave', async () => {
++  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
++  const url = 'ws://127.0.0.1:' + server.address().port;
++  const a = await connect(url);
++  const b = await connect(url);
++  const c = await connect(url);
++  try {
++    a.ws.send('null'); // valid JSON but not a message; must not crash
++    a.send({ type: 'CREATE_ROOM', displayName: 'Alice' });
++    const host = await a.wait('ROOM_CREATED');
++    assert.deepEqual(host.peers, []);
++    assert.ok(host.iceServers.length);
++    b.send({ type: 'JOIN_ROOM', code: host.code, displayName: 'Bob' });
++    const guest = await b.wait('ROOM_JOINED');
++    assert.equal(guest.peers[0].id, host.peerId);
++    await a.wait('PEER_JOINED');
++    a.send({ type: 'VOICE_STATE', voiceJoined: true });
++    await b.wait('VOICE_STATE', m => m.voiceJoined);
++    const offer = { type: 'offer', sdp: { type: 'offer', sdp: 'test' } };
++    a.send({ type: 'VOICE_SIGNAL', targetId: guest.peerId, signal: offer });
++    b.send({ type: 'VOICE_STATE', voiceJoined: true });
++    await a.wait('VOICE_STATE', m => m.voiceJoined);
++    assert.equal(b.inbox.some(m => m.type === 'VOICE_SIGNAL'), false, 'no signal before both opt in');
++    a.send({ type: 'VOICE_SIGNAL', targetId: guest.peerId, signal: offer });
++    const forwarded = await b.wait('VOICE_SIGNAL');
++    assert.deepEqual(forwarded.signal, offer);
++    assert.equal(forwarded.fromId, host.peerId);
++    b.send({ type: 'VOICE_SIGNAL', targetId: host.peerId, signal: { type: 'ice', candidate: { candidate: 'test' } } });
++    assert.equal((await a.wait('VOICE_SIGNAL')).signal.type, 'ice');
++
++    c.send({ type: 'JOIN_ROOM', code: host.code, displayName: 'Carol' });
++    const third = await c.wait('ROOM_JOINED');
++    assert.ok(third.peers.every(p => p.voiceJoined));
++    b.send({ type: 'VOICE_STATE', voiceJoined: true, voiceMuted: true });
++    assert.equal((await a.wait('VOICE_STATE', m => m.peerId === guest.peerId)).voiceMuted, true);
++    b.send({ type: 'VOICE_STATE', voiceJoined: false });
++    assert.equal((await a.wait('VOICE_STATE', m => m.peerId === guest.peerId)).voiceJoined, false);
++    b.send({ type: 'LEAVE_ROOM' });
++    assert.equal((await a.wait('PEER_LEFT')).peerId, guest.peerId);
++    // Host disconnect with a watcher still present must preserve the room.
++    a.ws.terminate();
++    await c.wait('PEER_LEFT', m => m.peerId === host.peerId);
++    const replacement = await connect(url);
++    try {
++      replacement.send({ type: 'CREATE_ROOM', previousCode: host.code, displayName: 'Alice' });
++      const resumed = await replacement.wait('ROOM_CREATED');
++      assert.equal(resumed.code, host.code);
++      assert.deepEqual(resumed.peers.map(p => p.id), [third.peerId]);
++    } finally { replacement.ws.terminate(); }
++  } finally {
++    for (const client of [a,b,c]) client.ws.terminate();
++    await new Promise(resolve => server.close(resolve));
++    wss.close();
++    for (const room of rooms.rooms.values()) clearTimeout(room.emptyTimer);
++  }
++});
+diff --git a/tests/voice_browser.py b/tests/voice_browser.py
+new file mode 100644
+index 0000000..1a6ab87
+--- /dev/null
++++ b/tests/voice_browser.py
+@@ -0,0 +1,81 @@
++"""Optional real Chromium test. Start the built server, then run this file.
++Requires Python playwright and a Chromium installation (CHROMIUM_PATH optional).
++Uses a synthetic microphone; no actual physical microphone is recorded.
++"""
++import os
++from playwright.sync_api import sync_playwright
++
++BASE_URL = os.environ.get("SYNCWATCH_TEST_URL", "http://localhost:3000")
++
++with sync_playwright() as p:
++    args = ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream",
++            "--allow-loopback-in-peer-connection", "--disable-features=WebRtcHideLocalIpsWithMdns"]
++    browser = p.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH") or None,
++                                headless=True, args=args)
++    context = browser.new_context(permissions=["microphone"])
++    context.add_init_script("""
++      window.pcs = []; window.sockets = []; window.micRequests = 0;
++      const get = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
++      navigator.mediaDevices.getUserMedia = (...args) => { micRequests++; return get(...args); };
++      const RTC = window.RTCPeerConnection;
++      window.RTCPeerConnection = class extends RTC {
++        constructor(...args) { super(...args); pcs.push(this); }
++      };
++      const WS = window.WebSocket;
++      window.WebSocket = class extends WS {
++        constructor(...args) { super(...args); sockets.push(this); }
++      };
++    """)
++
++    def lobby(name):
++        page = context.new_page()
++        page.goto(BASE_URL)
++        page.get_by_placeholder("Enter your nickname").fill(name)
++        return page
++
++    def connected(*pages):
++        for page in pages:
++            page.wait_for_function("pcs.some(pc => pc.connectionState === 'connected')", timeout=20000)
++            page.wait_for_function("document.querySelector('audio[data-voice-peer]')?.currentTime > 0", timeout=10000)
++            page.wait_for_function("""async () => {
++              const pc = pcs.find(pc => pc.connectionState === 'connected');
++              return [...(await pc.getStats()).values()].some(s =>
++                s.type === 'inbound-rtp' && s.kind === 'audio' && s.bytesReceived > 0);
++            }""")
++
++    a = lobby("Alice")
++    a.get_by_text("Create room", exact=False).first.click()
++    a.locator("#tour-voice-bar").wait_for()
++    code = a.evaluate("sessionStorage.getItem('sw_code')")
++    b = lobby("Bob")
++    b.get_by_placeholder("ABCDEF").fill(code)
++    b.get_by_text("Join room", exact=True).click()
++    b.locator("#tour-voice-bar").wait_for()
++    a.get_by_title("Join voice chat").click()
++    a.wait_for_function("micRequests === 1")
++    assert b.evaluate("micRequests") == 0
++    b.get_by_title("Join voice chat").click()
++    connected(a, b)
++
++    a.get_by_title("Mute", exact=True).click()
++    assert not a.evaluate("pcs.find(pc => pc.connectionState === 'connected').getSenders()[0].track.enabled")
++    a.get_by_title("Unmute", exact=True).click()
++    b.get_by_text("Leave voice", exact=True).click()
++    a.wait_for_function("!document.querySelector('audio[data-voice-peer]')")
++    assert b.evaluate("pcs.every(pc => pc.connectionState === 'closed')")
++    b.get_by_title("Join voice chat").click()
++    connected(a, b)
++
++    # Reconnect host while guest remains. Verify a new peer ID, same room,
++    # recovered audio, and no new mic permission request.
++    old_id = a.evaluate("sessionStorage.getItem('sw_id')")
++    a.evaluate("sockets.find(s => s.readyState === WebSocket.OPEN).close()")
++    a.wait_for_function("oldId => sessionStorage.getItem('sw_id') !== oldId", arg=old_id)
++    assert a.evaluate("sessionStorage.getItem('sw_code')") == code
++    connected(a, b)
++    assert a.evaluate("micRequests") == 1
++
++    b.locator("#tour-leave-btn").click()
++    a.wait_for_function("!document.querySelector('audio[data-voice-peer]')")
++    print("PASS: two-way audio RTP, explicit opt-in, mute, voice rejoin, host reconnect, room leave")
++    browser.close()
+diff --git a/tests/ws.test.cjs b/tests/ws.test.cjs
+new file mode 100644
+index 0000000..b7cf455
+--- /dev/null
++++ b/tests/ws.test.cjs
+@@ -0,0 +1,33 @@
++const { test } = require('node:test');
++const assert = require('node:assert/strict');
++
++test('room snapshot survives listener gaps and stale reconnect sockets are ignored', async () => {
++  const { SyncWatchWS } = await import('../client-react/src/ws.js');
++  class FakeSocket {
++    static OPEN = 1;
++    constructor(url) { this.url = url; this.readyState = 1; this.sent = []; }
++    send(message) { this.sent.push(JSON.parse(message)); }
++    close() { this.readyState = 3; }
++    receive(msg) { this.onmessage({ data: JSON.stringify(msg) }); }
++  }
++  global.WebSocket = FakeSocket;
++  const ws = new SyncWatchWS('ws://first');
++  try {
++    const first = ws._ws;
++    first.onopen();
++    first.receive({ type: 'ROOM_JOINED', code: 'ABCDEF', peerId: 'self', peers: [{ id: 'host', voiceJoined: false }] });
++    first.receive({ type: 'VOICE_STATE', peerId: 'host', voiceJoined: true, voiceMuted: false });
++    assert.equal(ws.roomSnapshot.peers.get('host').voiceJoined, true);
++    ws.reconnect('ws://second');
++    const second = ws._ws;
++    first.onclose();
++    first.receive({ type: 'ROOM_CREATED', code: 'STALE', peerId: 'old' });
++    assert.equal(ws.roomSnapshot, null);
++    second.onopen();
++    second.receive({ type: 'ROOM_CREATED', code: 'NEW', peerId: 'new', peers: [] });
++    assert.equal(ws.roomSnapshot.code, 'NEW');
++    ws.send({ type: 'LEAVE_ROOM' });
++    assert.equal(ws.roomSnapshot, null);
++    assert.equal(second.sent.at(-1).type, 'LEAVE_ROOM');
++  } finally { ws.close(); delete global.WebSocket; }
++});
+-- 
+2.56.1
+
