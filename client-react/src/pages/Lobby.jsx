@@ -112,6 +112,7 @@ export function Lobby({ ws, onJoined }) {
       // On a rejoin-as-host (e.g. refresh), the server replays the
       // room's current stream + recent chat — persist it the same way
       // we do for watchers below, so Room.jsx can restore it on mount.
+      session.set('sw_initial_peers', JSON.stringify(msg.peers || []));
       session.set('sw_initial_stream_url', msg.streamUrl || '');
       session.set('sw_initial_chat', JSON.stringify(msg.chatHistory || []));
       session.set('sw_initial_video_state', JSON.stringify(msg.lastVideoState || null));

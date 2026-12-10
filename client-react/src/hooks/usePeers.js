@@ -9,7 +9,7 @@ import { useState, useEffect, useCallback } from 'react';
 // exclusively from this hook's own listeners below, including on a
 // reconnect, since ROOM_JOINED fires again there too.
 export function usePeers(ws, code, myId, initialPeers = []) {
-  const [peers,      setPeers]      = useState(initialPeers);  // { id, displayName, role, hasControl, voiceJoined, voiceMuted }
+  const [peers,      setPeers]      = useState(() => ws.roomSnapshot ? [...ws.roomSnapshot.peers.values()] : initialPeers);  // { id, displayName, role, hasControl, voiceJoined, voiceMuted }
   const [controller, setController] = useState(null); // peerId of current controller
 
   useEffect(() => {
@@ -17,9 +17,12 @@ export function usePeers(ws, code, myId, initialPeers = []) {
     // fires on every join AND every reconnect (both watcher and host), so
     // it's what keeps this list accurate after a network blip without
     // needing anything more clever.
-    const offJoined = ws.on('ROOM_JOINED', (msg) => {
+    const joined = (msg) => {
       setPeers((msg.peers || []).map(p => ({ ...p, hasControl: false, voiceJoined: !!p.voiceJoined, voiceMuted: !!p.voiceMuted })));
-    });
+      setController(null);
+    };
+    const offJoined = ws.on('ROOM_JOINED', joined);
+    const offCreated = ws.on('ROOM_CREATED', joined);
     const offPeerJoined = ws.on('PEER_JOINED', (msg) => {
       setPeers(prev => {
         // Guards against ever showing two rows for the same person. This
@@ -59,7 +62,7 @@ export function usePeers(ws, code, myId, initialPeers = []) {
       setPeers(prev => prev.map(p => p.id === msg.peerId ? { ...p, voiceJoined: !!msg.voiceJoined, voiceMuted: !!msg.voiceMuted } : p));
     });
 
-    return () => { offJoined(); offPeerJoined(); offPeerLeft(); offGrant(); offRevoke(); offVoiceState(); };
+    return () => { offJoined(); offCreated(); offPeerJoined(); offPeerLeft(); offGrant(); offRevoke(); offVoiceState(); };
   }, [ws]);
 
   const grantControl = useCallback((targetId) => {

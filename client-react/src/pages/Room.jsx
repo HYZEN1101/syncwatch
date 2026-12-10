@@ -152,6 +152,7 @@ export function Room({ ws, onLeave }) {
         setTimeout(() => setCodeChanged(false), 8000);
       }
       setCode(msg.code);
+      setInitialPeers(msg.peers || []);
       session.set('sw_code', msg.code);
       session.set('sw_id', msg.peerId);
       ws._joinedOnThisConnection = true;
@@ -259,7 +260,7 @@ export function Room({ ws, onLeave }) {
     if (url) { try { setStreamHostname(new URL(url).hostname); } catch {} }
     checkBridgeRef.current?.();
   });
-  const voice = useVoice(ws, code, myId);
+  const voice = useVoice(ws);
   const chat  = useChat(ws, code, initialChat);
   const whimsy = useWhimsy(ws, code);
 

@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from 'react';
+import { useState, useEffect } from 'react';
 import { SyncWatchWS } from './ws';
 import { Lobby } from './pages/Lobby';
 import { Room  } from './pages/Room';
@@ -12,7 +12,7 @@ function defaultWsUrl() {
   // In Electron, location.protocol is 'http:' and host is 'localhost:3000'
   // In browser with ngrok, protocol is 'https:' so we use wss://
   const proto = window.location.protocol === 'https:' ? 'wss://' : 'ws://';
-  return proto + window.location.host;
+  return proto + window.location.host + (import.meta.env.DEV ? '/ws' : '');
 }
 
 export default function App() {
@@ -42,18 +42,20 @@ export default function App() {
   );
 
   // Single WS instance for app lifetime — stored in a ref so it never re-creates
-  const wsRef = useRef(null);
-  if (!wsRef.current) {
-    wsRef.current = new SyncWatchWS(defaultWsUrl());
-  }
+  const [ws] = useState(() => new SyncWatchWS(defaultWsUrl(), false));
+  useEffect(() => {
+    ws.start();
+    return () => ws.close();
+  }, [ws]);
 
   function handleJoined() { setPage('room'); }
   function handleLeave()  {
+    ws.send({ type: 'LEAVE_ROOM' });
     session.clear();
     setPage('lobby');
   }
 
   return page === 'lobby'
-    ? <Lobby ws={wsRef.current} onJoined={handleJoined} />
-    : <Room  ws={wsRef.current} onLeave={handleLeave} />;
+    ? <Lobby ws={ws} onJoined={handleJoined} />
+    : <Room  ws={ws} onLeave={handleLeave} />;
 }

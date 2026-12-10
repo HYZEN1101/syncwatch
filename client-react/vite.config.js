@@ -14,7 +14,8 @@ export default defineConfig({
   },
   server: {
     proxy: {
-      '/_syncwatch': 'http://localhost:3000',
+      '/ws': { target: 'ws://127.0.0.1:3000', ws: true },
+      '/_syncwatch': 'http://127.0.0.1:3000',
     },
   },
 });

@@ -171,7 +171,7 @@ class RoomManager {
     }
   }
 
-  leave(code, ws) {
+  leave(code, ws, preserveHost = false) {
     const room = this.rooms.get(code);
     if (!room) return;
     room.peers.delete(ws);
@@ -195,11 +195,12 @@ class RoomManager {
           this.rooms.delete(code);
         }
       }, GRACE_PERIOD_MS);
+      room.emptyTimer.unref?.();
       return;
     }
 
-    // If host left but others remain, promote the next peer immediately
-    if (room.host === ws) {
+    // A disconnected host can resume its room; only an explicit leave transfers ownership.
+    if (room.host === ws && !preserveHost) {
       room.host = [...room.peers][0];
       room.host.role = 'host';
     }
@@ -229,8 +230,7 @@ class RoomManager {
     const staleHost = room.host;
     let staleEvictedId = null;
     if (staleHost && staleHost !== ws) {
-      staleEvictedId = staleHost.id;
-      room.peers.delete(staleHost);
+      if (room.peers.delete(staleHost)) staleEvictedId = staleHost.id;
       // See join()'s identical comment on this — avoids a redundant
       // second PEER_LEFT broadcast when this connection's own close
       // handler eventually fires too.

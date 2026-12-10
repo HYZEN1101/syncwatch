@@ -19,6 +19,7 @@ app.get('/_syncwatch/config', (_req, res) => res.json(publicConfig));
 // you believe is the same room, you have two separate server processes —
 // not a code bug.
 app.get('/_syncwatch/rooms', (_req, res) => {
+  if (process.env.SYNCWATCH_DEBUG_ROOMS !== '1') return res.sendStatus(404);
   const snapshot = [...rooms.rooms.entries()].map(([code, room]) => ({
     code,
     peerCount: room.peers.size,
@@ -28,8 +29,35 @@ app.get('/_syncwatch/rooms', (_req, res) => {
 });
 
 const server = http.createServer(app);
-const wss    = new WebSocketServer({ server });
+const wss    = new WebSocketServer({ server, maxPayload: 128 * 1024 });
 const rooms  = new RoomManager();
+
+// STUN discovers direct routes; TURN is optional for networks that cannot
+// establish a direct connection. These credentials are sent to room members.
+const iceServers = [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }];
+if (process.env.TURN_URLS && process.env.TURN_USERNAME && process.env.TURN_CREDENTIAL) {
+  iceServers.push({
+    urls: process.env.TURN_URLS.split(',').map(url => url.trim()).filter(url => /^turns?:/.test(url)),
+    username: process.env.TURN_USERNAME,
+    credential: process.env.TURN_CREDENTIAL,
+  });
+  if (!iceServers.at(-1).urls.length) iceServers.pop();
+}
+
+function roomPeers(code, ws) {
+  return [...rooms.get(code).peers].filter(p => p !== ws).map(p => ({
+    id: p.id, displayName: p.displayName, role: p.role,
+    voiceJoined: !!p.voiceJoined, voiceMuted: !!p.voiceMuted,
+  }));
+}
+
+function leaveRoom(ws, preserveHost = false) {
+  const code = ws.roomCode;
+  if (!code) return;
+  broadcast(code, { type: MSG.PEER_LEFT, peerId: ws.id, displayName: ws.displayName }, ws);
+  rooms.leave(code, ws, preserveHost);
+  ws.roomCode = null;
+}
 
 function send(ws, obj) {
   if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(obj));
@@ -51,14 +79,11 @@ wss.on('connection', (ws) => {
   ws.on('message', (raw) => {
     let msg;
     try { msg = JSON.parse(raw); } catch { return; }
-    handle(ws, msg);
+    if (msg && typeof msg === 'object' && !Array.isArray(msg)) handle(ws, msg);
   });
 
   ws.on('close', () => {
-    if (ws.roomCode) {
-      broadcast(ws.roomCode, { type: MSG.PEER_LEFT, peerId: ws.id, displayName: ws.displayName }, ws);
-      rooms.leave(ws.roomCode, ws);
-    }
+    leaveRoom(ws, true);
   });
 });
 
@@ -97,12 +122,21 @@ const heartbeatInterval = setInterval(() => {
     ws.ping();
   });
 }, HEARTBEAT_MS);
+heartbeatInterval.unref();
 wss.on('close', () => clearInterval(heartbeatInterval));
 
 function handle(ws, msg) {
   switch (msg.type) {
 
     case MSG.CREATE_ROOM: {
+      if (typeof msg.displayName !== 'string' || !msg.displayName.trim()) return send(ws, { type: MSG.ERROR, reason: 'Name required.' });
+      if (ws.roomCode && ws.roomCode === msg.previousCode && ws.role === 'host') {
+        const room = rooms.get(ws.roomCode);
+        send(ws, { type: MSG.ROOM_CREATED, code: ws.roomCode, peerId: ws.id, role: 'host', peers: roomPeers(ws.roomCode, ws), iceServers,
+          streamUrl: room.streamUrl, chatHistory: room.chatHistory, lastVideoState: room.lastVideoState, whimsyEnabled: room.whimsyEnabled });
+        return;
+      }
+      if (ws.roomCode) leaveRoom(ws);
       // RECONNECT/REFRESH PATH: if this client previously hosted a room
       // and that room still exists (within its grace period — e.g. the
       // tab got paused in DevTools, or the page was simply refreshed),
@@ -115,7 +149,7 @@ function handle(ws, msg) {
           const result = rooms.rejoinAsHost(msg.previousCode, ws, msg.displayName);
           if (result.ok) {
             send(ws, {
-              type: MSG.ROOM_CREATED, code: msg.previousCode, peerId: ws.id, role: 'host', rejoined: true,
+              type: MSG.ROOM_CREATED, code: msg.previousCode, peerId: ws.id, role: 'host', rejoined: true, peers: roomPeers(msg.previousCode, ws), iceServers,
               streamUrl: result.streamUrl, chatHistory: result.chatHistory, lastVideoState: result.lastVideoState,
               whimsyEnabled: result.whimsyEnabled,
             });
@@ -135,24 +169,24 @@ function handle(ws, msg) {
         }
       }
 
-      if (ws.roomCode) rooms.leave(ws.roomCode, ws);
       // whimsyEnabled seeds the room's starting state from whoever creates
       // it — see roomManager.js's create() and messageTypes.js's
       // WHIMSY_SET comment. Defaults to false (via roomManager's own
       // default param) if the client didn't send one at all.
       const code = rooms.create(ws, msg.displayName, !!msg.whimsyEnabled);
-      send(ws, { type: MSG.ROOM_CREATED, code, peerId: ws.id, role: 'host', whimsyEnabled: !!msg.whimsyEnabled });
+      send(ws, { type: MSG.ROOM_CREATED, code, peerId: ws.id, role: 'host', peers: [], iceServers, whimsyEnabled: !!msg.whimsyEnabled });
       break;
     }
 
     case MSG.JOIN_ROOM: {
+      if (typeof msg.displayName !== 'string' || !msg.displayName.trim()) return send(ws, { type: MSG.ERROR, reason: 'Name required.' });
       const code = String(msg.code || '').trim().toUpperCase().slice(0, 6);
       if (!code) { send(ws, { type: MSG.ERROR, reason: 'Invalid room code.' }); return; }
-      if (ws.roomCode) rooms.leave(ws.roomCode, ws);
+      if (ws.roomCode) leaveRoom(ws);
       const result = rooms.join(code, ws, msg.displayName);
       if (!result.ok) { send(ws, { type: MSG.ERROR, reason: result.reason }); return; }
       send(ws, {
-        type: MSG.ROOM_JOINED, code, peerId: ws.id, role: 'watcher', peers: result.peers,
+        type: MSG.ROOM_JOINED, code, peerId: ws.id, role: 'watcher', peers: result.peers, iceServers,
         // Bring a (re)joining peer up to speed automatically — this is
         // what makes a watcher's page refresh actually recoverable: they
         // get the current movie URL, recent chat, and last known playback
@@ -172,11 +206,7 @@ function handle(ws, msg) {
     }
 
     case MSG.LEAVE_ROOM: {
-      if (ws.roomCode) {
-        broadcast(ws.roomCode, { type: MSG.PEER_LEFT, peerId: ws.id, displayName: ws.displayName }, ws);
-        rooms.leave(ws.roomCode, ws);
-        ws.roomCode = null;
-      }
+      leaveRoom(ws);
       break;
     }
 
@@ -207,10 +237,13 @@ function handle(ws, msg) {
     }
 
     case MSG.VOICE_SIGNAL: {
-      if (!ws.roomCode) return;
+      if (!ws.roomCode || !ws.voiceJoined) return;
       const room = rooms.get(ws.roomCode);
-      if (!room) return;
-      const target = [...room.peers].find(p => p.id === msg.targetId);
+      const signal = msg.signal;
+      if (!room?.peers.has(ws) || !signal || !['offer', 'answer', 'ice'].includes(signal.type)) return;
+      if (signal.type === 'ice' ? !signal.candidate || typeof signal.candidate.candidate !== 'string' :
+          signal.sdp?.type !== signal.type || typeof signal.sdp.sdp !== 'string') return;
+      const target = [...room.peers].find(p => p.id === msg.targetId && p !== ws && p.voiceJoined);
       if (target) send(target, {
         type:     MSG.VOICE_SIGNAL,
         signal:   msg.signal,
@@ -286,7 +319,7 @@ function handle(ws, msg) {
     case MSG.VOICE_STATE: {
       if (!ws.roomCode) return;
       ws.voiceJoined = !!msg.voiceJoined;
-      ws.voiceMuted  = !!msg.voiceMuted;
+      ws.voiceMuted  = ws.voiceJoined && !!msg.voiceMuted;
       // Excludes the sender — unlike WHIMSY_SET, there IS a simple local
       // echo here: the sender already knows their own state instantly
       // from their own click (see useVoice.js), no round-trip needed to
@@ -347,7 +380,7 @@ async function start() {
     });
   });
   console.log(`\n✅  SyncWatch server → http://localhost:${PORT}  (pid ${process.pid})`);
-  console.log(`💡  Empty rooms are kept alive for 30s before deletion, so a`);
+  console.log(`💡  Empty rooms are kept alive for 3 minutes before deletion, so a`);
   console.log(`    brief disconnect (DevTools pause, tab switch, network blip)`);
   console.log(`    won't destroy your room.`);
   console.log(`    If two browser windows can't see each other despite the same`);
@@ -374,4 +407,4 @@ if (require.main === module || process.versions.electron) {
   start().catch(err => { console.error('Server error:', err); process.exit(1); });
 }
 
-module.exports = { broadcast, send, server, rooms };
+module.exports = { broadcast, send, server, rooms, wss };

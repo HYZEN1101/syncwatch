@@ -357,6 +357,11 @@ function createPlaybackController(win) {
       partition: 'persist:playback',
     },
   });
+  // Third-party movie pages must not acquire a camera/microphone.
+  view.webContents.session.setPermissionRequestHandler((_contents, permission, callback) => {
+    callback(!['media', 'display-capture'].includes(permission));
+  });
+  view.webContents.session.setPermissionCheckHandler((_contents, permission) => permission !== 'media');
   win.contentView.addChildView(view);
   // Starts collapsed — Player.jsx's ResizeObserver reports the real bounds
   // once the placeholder element it tracks actually mounts and has a size.

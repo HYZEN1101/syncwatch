@@ -285,27 +285,21 @@ app.whenReady().then(async () => {
     }
   );
 
-  // Voice chat's mic access (useVoice.js's getUserMedia call) depends on
-  // Electron actually approving the browser permission prompt. Electron
-  // currently auto-approves permission requests when no handler is
-  // registered at all — but its own docs mark that as legacy behavior
-  // "that will be removed in a future release," so relying on it silently
-  // is fragile. Making it explicit here means mic access keeps working
-  // regardless of what that default becomes, and gives a single place to
-  // look if mic permission is ever the suspected cause of the still-open
-  // "no mic" report (see HANDOFF_ACTIVE_BUGS.md #3) — this doesn't fix
-  // that bug (still needs real symptom details), but rules out "Electron
-  // silently blocked the permission prompt" as a possible cause of it,
-  // and is fully testable solo (click "Join Voice" in your own room, no
-  // peer required, since ensureMic() runs the same way either way).
-  // Scoped to session.defaultSession (the main window's own session) only
-  // — NOT the playback view's 'persist:playback' session (electron/
-  // playback.js), since that renders arbitrary third-party streaming
-  // sites that have no business requesting the mic at all.
-  session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
-    callback(true); // preserves the previous default-allow behavior, just explicitly
+  // Only the trusted local app's top-level renderer may use the mic.
+  // Never grant access to embedded streaming frames or arbitrary pages.
+  const appOrigin = `http://localhost:${PORT}`;
+  const trusted = (contents, details) => contents === mainWindow?.webContents &&
+    details.isMainFrame && details.requestingUrl?.startsWith(appOrigin + '/');
+  session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) => {
+    const audioOnly = permission === 'media' && details.mediaTypes?.length > 0 &&
+      details.mediaTypes.every(type => type === 'audio');
+    callback(trusted(contents, details) && (audioOnly || ['fullscreen', 'clipboard-sanitized-write'].includes(permission)));
   });
-  session.defaultSession.setPermissionCheckHandler(() => true);
+  session.defaultSession.setPermissionCheckHandler((contents, permission, origin, details) => {
+    const audioOnly = permission === 'media' && details.mediaType === 'audio';
+    return contents === mainWindow?.webContents && details.isMainFrame &&
+      origin === appOrigin && (audioOnly || ['fullscreen', 'clipboard-sanitized-write'].includes(permission));
+  });
 
   try {
     startServer();
