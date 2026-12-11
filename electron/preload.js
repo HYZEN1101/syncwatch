@@ -17,7 +17,22 @@ contextBridge.exposeInMainWorld('syncwatch', {
   // client-react/src/hooks/useSync.js and client-react/src/components/
   // Player.jsx feature-detect this object's presence to decide whether to
   // use this path or fall back to the browser/iframe path.
+  overlay: {
+    setRegions: (regions, dragging) => ipcRenderer.invoke('overlay:regions', regions, dragging),
+    onEdge: callback => {
+      const listener=(_event,edge)=>callback(edge);
+      ipcRenderer.on('overlay:edge',listener);
+      return ()=>ipcRenderer.removeListener('overlay:edge',listener);
+    },
+  },
   playback: {
+    setObscured: value => ipcRenderer.invoke('playback:set-obscured',value),
+    exitFullscreen: () => ipcRenderer.invoke('playback:exit-fullscreen'),
+    onFullscreen: callback => {
+      const listener=(_event,state)=>callback(state);
+      ipcRenderer.on('playback:fullscreen',listener);
+      return ()=>ipcRenderer.removeListener('playback:fullscreen',listener);
+    },
     unload: () => ipcRenderer.invoke('playback:unload'),
     loadUrl:        (url)      => ipcRenderer.invoke('playback:load-url', url),
     command:        (action, seconds) => ipcRenderer.invoke('playback:command', { action, seconds }),

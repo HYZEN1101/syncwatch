@@ -115,6 +115,57 @@ test('real WebSocket room snapshots, opt-in signaling, mute and leave', async ()
       const fresh = await replacement.wait('ROOM_JOINED');
       assert.equal(fresh.role, 'watcher');
       assert.equal(fresh.chatHistory[0].self, false);
+      c.send({type:"ROOM_MODERATE",action:"chat",enabled:true});
+      await replacement.wait("ROOM_SETTINGS",m=>m.chatEnabled);
+      assert.ok(fresh.returnToken);
+      assert.notEqual(fresh.returnToken,fresh.resumeToken);
+      // A voluntary leave keeps authorship, not the old active resume token.
+      replacement.send({type:'CHAT_MSG',text:'returning message'});
+      const own=await replacement.wait('CHAT_MSG',m=>m.text==='returning message');
+      await c.wait('CHAT_MSG',m=>m.id===own.id);
+      c.send({type:'CHAT_REACTION',messageId:own.id,emoji:'❤️'});
+      const react=await c.wait('CHAT_REACTION',m=>m.messageId===own.id);
+      assert.deepEqual(react.reactions,[{emoji:'❤️',count:1,self:true}]);
+      assert.deepEqual((await replacement.wait('CHAT_REACTION',m=>m.messageId===own.id)).reactions,[{emoji:'❤️',count:1,self:false}]);
+      replacement.send({type:'LEAVE_ROOM'});
+      await c.wait('PEER_LEFT',m=>m.peerId===fresh.peerId);
+      replacement.send({type:'JOIN_ROOM',code:host.code,displayName:'Carol',resumeToken:fresh.resumeToken});
+      assert.match((await replacement.wait('ERROR')).reason,/expired|removed/);
+      replacement.send({type:'JOIN_ROOM',code:host.code,displayName:'Carol',returnToken:fresh.returnToken});
+      const returned=await replacement.wait('ROOM_JOINED');
+      assert.notEqual(returned.resumeToken,fresh.resumeToken);
+      const history=returned.chatHistory.find(m=>m.id===own.id);
+      assert.equal(history.self,true);
+      assert.deepEqual(history.reactions,[{emoji:'❤️',count:1,self:false}]);
+      assert.equal(history.memberId,undefined);
+      c.send({type:'CHAT_REACTION',messageId:own.id,emoji:'❤️'});
+      assert.deepEqual((await c.wait('CHAT_REACTION',m=>m.messageId===own.id)).reactions,[]);
+      c.send({type:'ROOM_MODERATE',action:'kick',targetId:returned.peerId});
+      await replacement.wait('ROOM_KICKED');
+      replacement.send({type:'JOIN_ROOM',code:host.code,displayName:'Carol',returnToken:fresh.returnToken});
+      await replacement.wait('ROOM_ADMISSION_PENDING');
+      const prompt=await c.wait('ROOM_ADMISSIONS',m=>m.requests.length>0);
+      const requestId=prompt.requests[0].id;
+      replacement.send({type:'CHAT_MSG',text:'not admitted'});
+      replacement.send({type:'ROOM_ADMISSION_DECIDE',requestId,allow:true});
+      replacement.send({type:'PING',nonce:'waiting'});
+      await replacement.wait('PONG',m=>m.nonce==='waiting');
+      assert.equal(rooms.get(host.code).peers.size,1);
+      assert.ok(!rooms.get(host.code).chatHistory.some(m=>m.text==='not admitted'));
+      c.send({type:'ROOM_ADMISSION_DECIDE',requestId,allow:true});
+      const admitted=await replacement.wait('ROOM_JOINED');
+      assert.equal(admitted.chatHistory.find(m=>m.id===own.id).self,true);
+      assert.equal(admitted.role,'watcher');
+      c.send({type:'ROOM_MODERATE',action:'kick',targetId:admitted.peerId});
+      await replacement.wait('ROOM_KICKED');
+      replacement.send({type:'JOIN_ROOM',code:host.code,displayName:'Carol',returnToken:fresh.returnToken});
+      await replacement.wait('ROOM_ADMISSION_PENDING');
+      const nextPrompt=await c.wait('ROOM_ADMISSIONS',m=>m.requests.length>0&&m.requests[0].id!==requestId);
+      c.send({type:'ROOM_ADMISSION_DECIDE',requestId:nextPrompt.requests[0].id,allow:false});
+      assert.match((await replacement.wait('ERROR')).reason,/declined/);
+      replacement.send({type:'JOIN_ROOM',code:host.code,displayName:'Carol',returnToken:fresh.returnToken});
+      assert.match((await replacement.wait('ERROR')).reason,/declined/);
+
     } finally { replacement.ws.terminate(); }
   } finally {
     for (const client of [a,b,c]) client.ws.terminate();

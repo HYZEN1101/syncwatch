@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from 'react';
 import { session } from '../session';
 import { normalizeServerUrl } from '../ws';
+import { rememberRoomIdentity,savedRoomIdentity,forgetRoomIdentity } from '../roomIdentity';
 import { HelpTour } from '../components/HelpTour';
 import { ThemeSwitcher } from '../components/ThemeSwitcher';
 import { isWhimsyEnabled } from '../whimsy';
@@ -34,9 +35,9 @@ function FloralDeco() {
 
 function ConnPill({ status, host }) {
   const map = {
-    open:       { dot:'#22c55e', label:'Connected',    bg:'rgba(34,197,94,0.09)',  color:'#15803d', border:'rgba(34,197,94,0.25)' },
-    connecting: { dot:'#f59e0b', label:'Connecting…',  bg:'rgba(245,158,11,0.09)', color:'#b45309', border:'rgba(245,158,11,0.25)' },
-    closed:     { dot:'#ef4444', label:'Disconnected', bg:'rgba(239,68,68,0.09)',  color:'#b91c1c', border:'rgba(239,68,68,0.25)' },
+    open:       { dot:'#22c55e', label:'Connected',    bg:'rgba(34,197,94,0.09)',  color:'var(--color-quality-good)', border:'rgba(34,197,94,0.25)' },
+    connecting: { dot:'#f59e0b', label:'Connecting…',  bg:'rgba(245,158,11,0.09)', color:'var(--color-quality-fair)', border:'rgba(245,158,11,0.25)' },
+    closed:     { dot:'#ef4444', label:'Disconnected', bg:'rgba(239,68,68,0.09)',  color:'var(--color-quality-weak)', border:'rgba(239,68,68,0.25)' },
   };
   const cfg = map[status] || map.connecting;
   return (
@@ -68,6 +69,8 @@ export function Lobby({ ws, onJoined }) {
   const [connStatus, setConnStatus] = useState(ws._status);
   const [error,      setError]      = useState('');
   const [pending, setPending] = useState(false);
+  const [waitingApproval,setWaitingApproval]=useState(false);
+  useEffect(()=>ws.on('ROOM_ADMISSION_PENDING',()=>setWaitingApproval(true)),[ws]);
   const pendingRef = useRef(false);
   const [shareUrl,   setShareUrl]   = useState(null);
   const [lanIP,      setLanIP]      = useState('');
@@ -141,8 +144,9 @@ export function Lobby({ ws, onJoined }) {
     pendingRef.current = true; setPending(true); setError('');
     try {
       const msg = await ws.requestRoom(serverUrl, join
-        ? { type:'JOIN_ROOM', code:code.trim().toUpperCase(), displayName }
+        ? { type:'JOIN_ROOM', code:code.trim().toUpperCase(), displayName, returnToken:savedRoomIdentity(serverUrl,code.trim().toUpperCase()) }
         : { type:'CREATE_ROOM', displayName, whimsyEnabled:isWhimsyEnabled() });
+      rememberRoomIdentity(ws._url,msg.code,msg.returnToken);
       session.set('sw_role',msg.role || (msg.type === 'ROOM_CREATED' ? 'host' : 'watcher'));
       session.set('sw_code',msg.code);
       session.set('sw_resume_token',msg.resumeToken || '');
@@ -154,8 +158,8 @@ export function Lobby({ ws, onJoined }) {
       session.set('sw_initial_video_state',JSON.stringify(msg.lastVideoState || null));
       ws._joinedOnThisConnection = true;
       onJoined();
-    } catch (err) { setError(err.message); }
-    finally { pendingRef.current = false; setPending(false); }
+    } catch (err) { setError(err.message); if(err.message.includes('Saved room identity expired'))forgetRoomIdentity(serverUrl,code.trim().toUpperCase()); }
+    finally { pendingRef.current = false; setPending(false);setWaitingApproval(false); }
   }
   const createRoom = () => submitRoom(false);
   const joinRoom = () => submitRoom(true);
@@ -264,13 +268,13 @@ export function Lobby({ ws, onJoined }) {
                       via ngrok
                     </p>
                     {tunnelInfo?.warning && (
-                      <p style={{ margin:'4px 0 0', fontSize:10, color:'#a15c00', background:'rgba(200,140,0,0.08)', padding:'6px 8px', borderRadius:6 }}>
+                      <p style={{ margin:'4px 0 0', fontSize:10, color:'var(--color-warning)', background:'rgba(200,140,0,0.08)', padding:'6px 8px', borderRadius:6 }}>
                         ⚠ {tunnelInfo.warning}
                       </p>
                     )}
                   </>
                 : <button onClick={handleTunnel} disabled={tunneling || pending}
-                    style={{ padding:'8px 16px', background:'var(--color-secondary)', color:'#fff', border:'none', borderRadius:8, fontSize:12, fontWeight:700, cursor:tunneling?'not-allowed':'pointer', opacity:tunneling?0.6:1, transition:'all 0.2s', width:'100%' }}>
+                    style={{ padding:'8px 16px', background:'var(--color-secondary)', color:'var(--color-on-secondary)', border:'none', borderRadius:8, fontSize:12, fontWeight:700, cursor:tunneling?'not-allowed':'pointer', opacity:tunneling?0.6:1, transition:'all 0.2s', width:'100%' }}>
                     {tunneling ? '⏳ Starting tunnel…' : '▶ Activate internet link'}
                   </button>
               }
@@ -336,15 +340,6 @@ export function Lobby({ ws, onJoined }) {
               placeholder="Enter your nickname" onKeyDown={e=>e.key==='Enter'&&(code.trim() ? joinRoom() : createRoom())} />
           </div>
 
-          <button className="btn-primary" onClick={createRoom} disabled={pending || tunneling} id="tour-create-btn">
-            Create room <span style={{ fontSize:15 }}>✦</span>
-          </button>
-
-          {/* Divider */}
-          <div className="petal-divider">
-            <span className="material-symbols-outlined" style={{ color:'var(--color-outline-variant)', fontSize:16, animation:'floatUp 5s ease-in-out infinite' }}>local_florist</span>
-          </div>
-
           {/* Join */}
           <div style={{ display:'flex', flexDirection:'column', gap:10 }}>
             <div style={{ display:'flex', flexDirection:'column', gap:6 }} id="tour-code-field">
@@ -355,7 +350,16 @@ export function Lobby({ ws, onJoined }) {
                 onChange={e=>setCode(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g,''))}
                 placeholder="ABCDEF" maxLength={6} onKeyDown={e=>e.key==='Enter'&&joinRoom()} />
             </div>
-            <button className="btn-secondary" onClick={joinRoom} disabled={pending || tunneling} id="tour-join-btn">{pending ? 'Connecting / requesting…' : 'Join room'}</button>
+            <button className="btn-secondary" onClick={joinRoom} disabled={pending || tunneling} id="tour-join-btn">{pending ? waitingApproval ? 'Waiting for host approval…' : 'Connecting / requesting…' : 'Join room'}</button>
+          </div>
+
+          <button className="btn-primary" onClick={createRoom} disabled={pending || tunneling} id="tour-create-btn">
+            Create room <span style={{ fontSize:15 }}>✦</span>
+          </button>
+
+          {/* Divider */}
+          <div className="petal-divider">
+            <span className="material-symbols-outlined" style={{ color:'var(--color-outline-variant)', fontSize:16, animation:'floatUp 5s ease-in-out infinite' }}>local_florist</span>
           </div>
 
           {/* Error */}
@@ -412,11 +416,6 @@ const tourSteps = [
     text: 'This is what your friends will see next to your messages and in the viewer list once you\'re in a room.',
   },
   {
-    selector: '#tour-create-btn',
-    title: 'Start a room',
-    text: 'Creates a new room and gives you a code to share with friends — you\'ll be the host.',
-  },
-  {
     selector: '#tour-code-field',
     title: 'Got a room code?',
     text: 'Type the 6-character code a friend sent you here to join their room.',
@@ -425,5 +424,10 @@ const tourSteps = [
     selector: '#tour-join-btn',
     title: 'Join a room',
     text: 'Click here after entering a friend\'s room code above.',
+  },
+  {
+    selector: '#tour-create-btn',
+    title: 'Start a room',
+    text: 'Creates a new room and gives you a code to share with friends — you\'ll be the host.',
   },
 ];

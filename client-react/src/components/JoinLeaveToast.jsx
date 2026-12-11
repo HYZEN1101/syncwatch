@@ -15,14 +15,16 @@ export function JoinLeaveToast({ ws }) {
   const idRef = useRef(0);
 
   useEffect(() => {
+    const timers=new Set();
     function push(text, kind) {
       const id = idRef.current++;
-      setToasts(prev => [...prev, { id, text, kind }]);
-      setTimeout(() => setToasts(prev => prev.filter(t => t.id !== id)), TOAST_MS);
+      setToasts(prev => [...prev, { id, text, kind }].slice(-5));
+      if(timers.size>=20){const old=timers.values().next().value;clearTimeout(old);timers.delete(old);}
+      const timer=setTimeout(()=>{timers.delete(timer);setToasts(prev=>prev.filter(t=>t.id!==id));},TOAST_MS);timers.add(timer);
     }
     const offJoined = ws.on('PEER_JOINED', msg => push(`${msg.displayName || 'Someone'} joined the room`, 'joined'));
     const offLeft   = ws.on('PEER_LEFT',   msg => push(`${msg.displayName || 'Someone'} left the room`, 'left'));
-    return () => { offJoined(); offLeft(); };
+    return () => { offJoined(); offLeft(); timers.forEach(clearTimeout);timers.clear(); };
   }, [ws]);
 
   if (toasts.length === 0) return null;

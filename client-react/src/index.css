@@ -823,3 +823,57 @@ button { font-family: var(--font-sans); font-weight: 500; }
 .player-controls { flex-wrap:wrap; container-type:inline-size; }
 @container (max-width:680px) { .player-shortcuts { display:none; } }
 .fullscreen-controls { padding-right:60px!important; min-height:54px; }
+
+/* Fullscreen native overlay retains the actual chat and controls, without
+   reserving any pixels in the player. */
+.room-chat-side.floating { right:66px; bottom:16px; transition:none; }
+.room-chat-side.floating .chat-panel-header { cursor:move; touch-action:none; }
+.room-chat-side.floating .chat-panel-header button { cursor:pointer; }
+.room-chat-side.floating .chat-resize { left:auto; right:0; }
+.room-chat-side.floating .chat-resize-vertical { top:auto; bottom:0; }
+.floating-chat-icon { width:42px; height:42px; touch-action:none; cursor:grab; }
+.chat-bubble-toggle { position:relative; }
+.chat-bubble-toggle.floating-chat-icon { position:fixed; }
+.unread-count { position:absolute; top:-4px; right:-4px; background:#b91c1c; color:#fff; border-radius:12px; padding:2px 5px; font-size:10px; font-weight:800; }
+.fullscreen-restore { position:fixed; bottom:0; left:50%; z-index:1040; transform:translateX(-50%); }
+.fullscreen-controls { padding-right:14px!important; }
+.chat-config,.chat-viewers { flex:none; max-height:35%; overflow:auto; border-bottom:1px solid var(--color-outline-variant); }
+.chat-config summary,.chat-viewers summary { cursor:pointer; font-size:11px; padding:7px 12px; color:var(--color-on-surface); font-weight:600; }
+.chat-viewers .room-viewers { max-height:none; }
+.room-chat-side.floating .chat-extra { display:none; }
+.player-controls { flex-wrap:nowrap; }
+
+
+/* Contrast-aware semantic foregrounds, including dark palettes. */
+html { color-scheme:light; }
+html.theme-dark { color-scheme:dark; }
+.btn-primary,.peer-avatar.host-avatar,.chat-input-row button,.chat-bubble-toggle { color:var(--color-on-primary); }
+.bubble-self { background:var(--color-bubble-own,var(--color-primary));color:var(--color-bubble-own-text,var(--color-on-primary)); }
+.bubble-peer,.theme-dark .bubble-peer { background:var(--color-bubble-peer,var(--color-surface-container-high));color:var(--color-bubble-peer-text,var(--color-on-surface)); }
+.chat-rainbow { background:linear-gradient(120deg,#ffd0e4,#d4d8ff,#b7efdc); color:#2a2438; }
+.mine .chat-rainbow { background:linear-gradient(120deg,#85234e,#4d3b89,#196461);color:#fff; }
+.chat-whimsy-motion .mine .chat-rainbow { background:hsl(var(--chat-hue) 55% 25%);color:white; }
+.chat-whimsy-motion .chat-rainbow { color:#22192b; }
+.chat-quote { opacity:1; }
+.chat-input-row input::placeholder,.sw-input::placeholder { color:var(--color-outline);opacity:1; }
+button:focus-visible,select:focus-visible,summary:focus-visible { outline:2px solid var(--color-primary);outline-offset:2px; }
+.app-header,.glass-card { background:var(--color-surface); }
+.sw-dialog { position:fixed; inset:0;margin:auto;max-width:min(480px,90vw);max-height:90vh;overflow:auto;border:1px solid var(--color-outline-variant);border-radius:16px;padding:18px;background:var(--color-surface);color:var(--color-on-surface);box-shadow:0 12px 50px #0006;z-index:3000; }
+.sw-dialog::backdrop { background:#0008; }
+.sw-dialog h2 { margin:0 0 12px;font-size:18px;font-weight:700; }
+.sw-dialog p { font-size:13px; }
+.dialog-actions { display:flex;align-items:center;justify-content:flex-end;gap:8px;margin-top:15px; }
+.dialog-actions .btn-primary { width:auto;padding:8px 15px;font-size:12px; }
+.theme-color-grid { display:grid;grid-template-columns:1fr 1fr;gap:10px; }
+.theme-color-grid label { display:grid;grid-template-columns:1fr auto;align-items:center;gap:4px;font-size:12px; }
+.theme-color-grid input { width:34px;height:28px; }
+.theme-color-grid code { grid-column:1/-1;font-size:11px; }
+.contrast-list { display:grid;gap:4px;font-size:12px; }
+.contrast-list>div { display:flex;justify-content:space-between;gap:10px; }
+.theme-preview { display:flex;gap:10px;margin-top:12px; }
+.theme-preview span { padding:8px;border-radius:12px;font-size:12px; }
+.message-reactions { display:flex;flex-wrap:wrap;gap:3px;max-width:100%; }
+.message-reactions button { border:1px solid var(--color-outline-variant);background:var(--color-surface-container-high);color:var(--color-on-surface);border-radius:12px;padding:2px 6px;font-size:11px;cursor:pointer; }
+.message-reactions button[aria-pressed="true"] { border-color:var(--color-primary);font-weight:700; }
+
+.app-header,.glass-card,.room-chat-side,.player-controls { color:var(--color-on-surface); }

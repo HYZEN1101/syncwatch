@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react';
-export function ConnectionQuality({ latency, connected = true, compact = false }) {
+export function ConnectionQuality({ latency, connected = true, compact = false, hideValue = false }) {
   const level = !connected ? 0 : !Number.isFinite(latency) ? 0 : latency <= 80 ? 4 : latency <= 150 ? 3 : latency <= 300 ? 2 : 1;
   const label = !connected ? 'Disconnected' : !Number.isFinite(latency) ? 'Measuring' : ['','Weak','Fair','Good','Excellent'][level];
-  const color = level >= 3 ? '#16a34a' : level === 2 ? '#d97706' : level === 1 ? '#dc2626' : 'var(--color-outline)';
-  return <span className="connection-quality" title={label + (Number.isFinite(latency) ? ' · ' + latency + ' ms round trip to room server' : '')} style={{ color }}>
+  const color = level >= 3 ? 'var(--color-quality-good)' : level === 2 ? 'var(--color-quality-fair)' : level === 1 ? 'var(--color-quality-weak)' : 'var(--color-outline)';
+  return <span className="connection-quality" title={label + (!hideValue && Number.isFinite(latency) ? ' · ' + latency + ' ms round trip to room server' : '')} style={{ color }}>
     <span className="connection-bars" aria-hidden="true">{[1,2,3,4].map(n => <i key={n} style={{height:3+n*3, opacity:n<=level?1:.22}} />)}</span>
     {!compact && <span>{Number.isFinite(latency) && connected ? latency + ' ms' : label}</span>}
   </span>;

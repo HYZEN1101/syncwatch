@@ -7,7 +7,7 @@ import { usePeers } from '../hooks/usePeers';
 // ELSE's voice status comes from usePeers() below, which tracks it from
 // server-relayed VOICE_STATE broadcasts; your own is already known
 // locally and doesn't need a round trip.
-export function PeerList({ ws, code, role, myId, initialPeers = [], myVoiceJoined = false, myVoiceMuted = false, moderate, latency, connected }) {
+export function PeerList({ ws, code, role, myId, initialPeers = [], myVoiceJoined = false, myVoiceMuted = false, moderate, latency, connected, showLatency = false, confirmAction }) {
   // Single source of truth for who's in the room — previously this
   // component had its OWN separate, duplicated ROOM_JOINED/PEER_JOINED/
   // PEER_LEFT listeners running independently of usePeers.js (which,
@@ -86,12 +86,12 @@ export function PeerList({ ws, code, role, myId, initialPeers = [], myVoiceJoine
               <div style={{ fontSize:13, fontWeight:500, color:'var(--color-on-surface-variant)', display:'flex', alignItems:'center', gap:5, overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}>
                 <span style={{ overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}>{peer.displayName}</span>
                 <VoiceIndicator joined={peer.voiceJoined} muted={peer.voiceMuted} />
-                <ConnectionQuality latency={peer.latencyMs} compact />
+                <ConnectionQuality latency={peer.latencyMs} compact={!showLatency} hideValue={!showLatency} />
               </div>
               {role === 'host' && moderate && <div className="room-peer-controls">
                 <button className="room-control-button" onClick={() => moderate('mute', !peer.hostMuted, peer.id)}>{peer.hostMuted ? 'Allow unmute' : 'Mute'}</button>
-                <button className="room-control-button" onClick={() => { if (confirm('Transfer hosting to ' + peer.displayName + '?')) moderate('transfer', true, peer.id); }}>Make host</button>
-                <button className="room-control-button" onClick={() => { if (confirm('Remove ' + peer.displayName + ' from the room?')) moderate('kick', true, peer.id); }}>Kick</button>
+                <button className="room-control-button" onClick={() => { confirmAction('Transfer hosting to '+peer.displayName+'?',()=>moderate('transfer',true,peer.id)); }}>Make host</button>
+                <button className="room-control-button" onClick={() => { confirmAction('Remove '+peer.displayName+' from the room?',()=>moderate('kick',true,peer.id)); }}>Kick</button>
               </div>}
               {peer.role==='host' && (
                 <span style={{ fontSize:9, fontWeight:800, color:'var(--color-primary)', textTransform:'uppercase', letterSpacing:'0.08em' }}>Host</span>

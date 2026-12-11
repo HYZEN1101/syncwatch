@@ -3,11 +3,13 @@ const path = require('path');
 const fs   = require('fs');
 const http = require('http');
 const os   = require('os');
+const { createOverlayManager } = require('./overlay');
 const { createPlaybackController } = require('./playback');
 const { autoUpdater } = require('electron-updater');
 
 const PORT = 3000;
 let mainWindow = null;
+let overlayManager = null;
 const { createTunnelManager } = require('./tunnel');
 
 // ── LAN IP ─────────────────────────────────────────────────────────────────
@@ -45,6 +47,7 @@ function localHandle(channel, fn) {
     return fn(...args);
   });
 }
+localHandle('overlay:regions', (regions, dragging) => overlayManager?.update(regions, dragging));
 localHandle('get-lan-ip', () => getLanIP());
 localHandle('get-tunnel-url', () => tunnel.info);
 localHandle('start-tunnel', () => tunnel.start());
@@ -110,10 +113,25 @@ function createWindow() {
 
   mainWindow.loadURL(`http://localhost:${PORT}`);
 
-  // Open all target=_blank links in the system browser
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url);
-    return { action: 'deny' };
+  // The single named about:blank popup is owned by the trusted local UI.
+  // It stays above the fullscreen native player, with pointer passthrough.
+  overlayManager = createOverlayManager(mainWindow);
+  mainWindow.webContents.setWindowOpenHandler(({ url, frameName }) => {
+    if (url === 'about:blank' && frameName === 'syncwatch-fullscreen-overlay' && playback.isFullscreen && mainWindow.webContents.getURL().startsWith(`http://localhost:${PORT}/`)) {
+      return {action:'allow', overrideBrowserWindowOptions:{
+        parent:mainWindow, frame:false, transparent:true, backgroundColor:'#00000000',
+        show:false, skipTaskbar:true, resizable:false, movable:false, hasShadow:false,
+        fullscreenable:false, ...mainWindow.getContentBounds(),
+      }};
+    }
+    if (/^https?:\/\//i.test(url)) shell.openExternal(url);
+    return { action:'deny' };
+  });
+  mainWindow.webContents.on('did-create-window', (child, details) => {
+    if (details.frameName === 'syncwatch-fullscreen-overlay') overlayManager.attach(child);
+  });
+  mainWindow.webContents.on('did-start-navigation', (_e,_url,_inPlace,mainFrame) => {
+    if (mainFrame) overlayManager?.close();
   });
 
   mainWindow.on('closed', () => { mainWindow = null; });

@@ -1,7 +1,8 @@
 import { memo, useState, useRef, useEffect, useMemo } from 'react';
 const REACTIONS = ['❤️','🔥','✨','😂','😮','👏'];
 
-const MessageRow = memo(function MessageRow({ msg, rainbow, onReply, disabled }) {
+const MessageRow = memo(function MessageRow({ msg, rainbow, onReply, onMessageReact, disabled }) {
+  const [picker,setPicker]=useState(false);
   if (msg.system) return <div className="chat-system">{msg.displayName || 'Someone'} {msg.kind === 'left' ? 'left' : 'joined'} the room</div>;
   return <div className={'chat-msg-row' + (msg.self ? ' mine' : '')}>
     {!msg.self && <span className="chat-sender">{msg.fromName}</span>}
@@ -14,11 +15,14 @@ const MessageRow = memo(function MessageRow({ msg, rainbow, onReply, disabled })
         onMouseDown={e => e.preventDefault()} onClick={() => onReply(msg)}>
         <span className="material-symbols-outlined">reply</span>
       </button>
+      <button className="chat-reply-btn" title="React to message" aria-label="React to message" disabled={disabled} onClick={()=>setPicker(v=>!v)}><span className="material-symbols-outlined">add_reaction</span></button>
     </div>
+    {picker && !disabled && <div className="message-reactions">{REACTIONS.map(emoji=><button key={emoji} onClick={()=>{onMessageReact(msg.id,emoji);setPicker(false);}}>{emoji}</button>)}</div>}
+    {!!msg.reactions?.length && <div className="message-reactions">{msg.reactions.map(r=><button key={r.emoji} disabled={disabled} aria-pressed={r.self} onClick={()=>onMessageReact(msg.id,r.emoji)}>{r.emoji} {r.count}</button>)}</div>}
   </div>;
 });
 
-export function ChatPanel({ messages, sendMessage, onReact, whimsyEnabled, rainbowMode = 'all', chatEnabled = true, visible = true, liteEffects = false }) {
+export function ChatPanel({ messages, sendMessage, onReact, onMessageReact, whimsyEnabled, rainbowMode = 'all', chatEnabled = true, visible = true, liteEffects = false }) {
   const [input, setInput] = useState('');
   const [replyTo, setReplyTo] = useState(null);
   const logRef = useRef(null);
@@ -53,7 +57,7 @@ export function ChatPanel({ messages, sendMessage, onReact, whimsyEnabled, rainb
     <div className="chat-log" ref={logRef}>
       {!messages.length && <div className="chat-empty">No messages yet 🌸</div>}
       {grouped.map(item => item.stamp ? <div className="chat-stamp" key={item.key}>{item.stamp}</div> :
-        <MessageRow key={item.key} msg={item.msg} onReply={onReply} disabled={!chatEnabled}
+        <MessageRow key={item.key} msg={item.msg} onReply={onReply} onMessageReact={onMessageReact} disabled={!chatEnabled}
           rainbow={whimsyEnabled && (rainbowMode === 'all' || rainbowMode === 'self' && item.msg.self)} />)}
     </div>
     {!chatEnabled && <div className="chat-disabled">Chat disabled by the host</div>}

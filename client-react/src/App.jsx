@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { SyncWatchWS } from './ws';
 import { Lobby } from './pages/Lobby';
 import { Room  } from './pages/Room';
+import { RoomDialog } from './components/RoomDialog';
 import { session } from './session';
 import { getInitialTheme, applyTheme } from './theme';
 
@@ -48,8 +49,10 @@ export default function App() {
     return () => ws.close();
   }, [ws]);
 
+  const [notice,setNotice]=useState('');
   function handleJoined() { setPage('room'); }
-  function handleLeave()  {
+  function handleLeave(reason)  {
+    if(typeof reason==='string')setNotice(reason);
     ws.send({ type: 'LEAVE_ROOM' });
     window.syncwatch?.playback?.unload?.().catch(() => {});
     session.clear();
@@ -57,6 +60,6 @@ export default function App() {
   }
 
   return page === 'lobby'
-    ? <Lobby ws={ws} onJoined={handleJoined} />
+    ? <><Lobby ws={ws} onJoined={handleJoined} />{notice&&<RoomDialog title='Room notice' message={notice} onAccept={()=>setNotice('')}/>}</>
     : <Room  ws={ws} onLeave={handleLeave} />;
 }

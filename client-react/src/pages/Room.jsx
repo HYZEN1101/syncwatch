@@ -1,5 +1,8 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { session } from '../session';
+import { rememberRoomIdentity } from '../roomIdentity';
+import { RoomDialog } from '../components/RoomDialog';
+import { Movable, useFullscreenOverlay } from '../components/FullscreenOverlay';
 import { ConnectionQuality, useConnectionQuality } from '../components/ConnectionQuality';
 import { ChatPanel } from '../components/ChatPanel';
 import { VoiceBar  } from '../components/VoiceBar';
@@ -108,9 +111,40 @@ export function Room({ ws, onLeave }) {
   // Same manual-trigger pattern as Lobby.jsx's tour — no auto-show on
   // first visit, no persisted "seen" state, just the help icon button.
   const [showTour, setShowTour] = useState(false);
-  // Custom fullscreen (CSS-driven, not the native Fullscreen API — see the
-  // comment at the fullscreen toggle button below for why).
+  // The embedded player owns fullscreen; the native controller manages bounds.
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [overlayAllowed,setOverlayAllowed] = useState(true);
+  const {destination:overlayRoot,edge} = useFullscreenOverlay(isFullscreen && overlayAllowed);
+  const [pinnedHidden,setPinnedHidden] = useState(false);
+  const [topHeld,setTopHeld] = useState(false);
+  const [bottomHeld,setBottomHeld] = useState(false);
+  const [unread,setUnread] = useState(0);
+  const [bubblePos,setBubblePos] = useState(null);
+  const [chatPos,setChatPos] = useState(null);
+  useEffect(()=>{if(!isFullscreen)return;const resize=()=>{setBubblePos(p=>p?{...p}:p);setChatPos(p=>p?{...p}:p);};window.addEventListener('resize',resize);return()=>window.removeEventListener('resize',resize);},[isFullscreen]);
+  const [peerLatency,setPeerLatency] = useState(()=>localStorage.getItem('sw_peer_latency')==='1');
+  useEffect(()=>{
+    if (window.syncwatch?.playback?.onFullscreen) return window.syncwatch.playback.onFullscreen(state=>{
+      setIsFullscreen(state.active); setOverlayAllowed(state.overlayAllowed);
+      setTopHeld(false);setBottomHeld(false);
+      if(!state.active){setFloatingOpen(false);setPinnedHidden(false);}
+    });
+    const change=()=>{setIsFullscreen(Boolean(document.fullscreenElement));setOverlayAllowed(false);};
+    document.addEventListener('fullscreenchange',change);
+    return ()=>document.removeEventListener('fullscreenchange',change);
+  },[]);
+  const [themeEditing,setThemeEditing]=useState(false);
+  const [confirmation,setConfirmation]=useState(null);
+  const [admissions,setAdmissions]=useState(()=>ws.roomSnapshot?.admissions||[]);
+  const [voiceFilter,setVoiceFilter]=useState(()=>localStorage.getItem('sw_voice_filter')!=='off');
+  useEffect(()=>ws.on('ROOM_ADMISSIONS',msg=>setAdmissions(msg.requests||[])),[ws]);
+  const requestAdmission = role==='host' ? admissions[0] : null;
+  useEffect(()=>{
+    if (requestAdmission && isFullscreen) window.syncwatch?.playback?.exitFullscreen().catch(()=>{});
+  },[requestAdmission?.id,isFullscreen]);
+  const confirmAction=(message,action)=>setConfirmation({message,action});
+  const obscured=showTour||themeEditing||!!confirmation||!!requestAdmission;
+  useEffect(()=>{window.syncwatch?.playback?.setObscured(obscured).catch(()=>{});return ()=>{window.syncwatch?.playback?.setObscured(false).catch(()=>{});};},[obscured]);
   const [sideOpen, setSideOpen] = useState(true);
   const [floatingOpen, setFloatingOpen] = useState(false);
   const [sideWidth, setSideWidth] = useState(() => Number(localStorage.getItem('sw_chat_width')) || 320);
@@ -121,6 +155,31 @@ export function Room({ ws, onLeave }) {
   const [resizing, setResizing] = useState(false);
   const quality = useConnectionQuality(ws);
   const panelOpen = isFullscreen ? floatingOpen : sideOpen;
+  useEffect(()=>{
+    if(panelOpen)setUnread(0);
+    return ws.on('CHAT_MSG',msg=>{if(!panelOpen && !msg.self)setUnread(n=>Math.min(99,n+1));});
+  },[ws,panelOpen]);
+  const dragStart = (e,setPosition,click) => {
+    if(e.button!==0 || e.target.closest('button') && !click)return;
+    const node=e.currentTarget;
+    const rect=(click ? node : sidebarRef.current).getBoundingClientRect();
+    const startX=e.clientX,startY=e.clientY;
+    let moved=false;
+    node.setPointerCapture(e.pointerId);
+    node.onpointermove=ev=>{
+      const dx=ev.clientX-startX,dy=ev.clientY-startY;
+      if(Math.abs(dx)+Math.abs(dy)>5)moved=true;
+      if(moved)setPosition({x:Math.max(0,Math.min(window.innerWidth-rect.width,rect.x+dx)),y:Math.max(0,Math.min(window.innerHeight-rect.height,rect.y+dy))});
+    };
+    const end=ev=>{node.onpointermove=node.onpointerup=node.onpointercancel=node.onlostpointercapture=null;if(!moved && click && ev.type==='pointerup')click();};
+    node.onpointerup=node.onpointercancel=node.onlostpointercapture=end;
+  };
+  const place=(position,w,h)=>position?{left:Math.max(0,Math.min(position.x,window.innerWidth-w)),top:Math.max(0,Math.min(position.y,window.innerHeight-h)),right:'auto',bottom:'auto'}:{};
+  const topVisible=!isFullscreen || edge==='top' || topHeld;
+  const bottomVisible=!isFullscreen || !pinnedHidden && (edge==='bottom' || bottomHeld);
+  const chromeStyle=(top)=>isFullscreen?{position:'fixed',left:0,right:0,[top?'top':'bottom']:0,zIndex:1030,
+    transform:(top?topVisible:bottomVisible)?'translateY(0)':`translateY(${top?'-110%':'110%'})`,
+    visibility:(top?topVisible:bottomVisible)?'visible':'hidden', transition:(top?topVisible:bottomVisible)?'transform .18s ease':'transform .18s ease, visibility 0s .18s'}:{};
   const panelWidth = isFullscreen ? floatWidth : sideWidth;
   const moderate = (action, enabled, targetId) => ws.send({type:'ROOM_MODERATE', action, enabled, targetId});
   const toggleChat = () => isFullscreen ? setFloatingOpen(v => !v) : setSideOpen(v => !v);
@@ -131,11 +190,12 @@ export function Room({ ws, onLeave }) {
     const initial = vertical ? sidebarRef.current.getBoundingClientRect().height : sidebarRef.current.getBoundingClientRect().width;
     const set = vertical ? setFloatHeight : isFullscreen ? setFloatWidth : setSideWidth;
     const key = vertical ? 'sw_float_chat_height' : isFullscreen ? 'sw_float_chat_width' : 'sw_chat_width';
+    if(isFullscreen && !chatPos){const r=sidebarRef.current.getBoundingClientRect();setChatPos({x:r.x,y:r.y});}
     setResizing(true);
     let value = initial;
     handle.onpointermove = ev => {
       const limit = (vertical ? window.innerHeight : window.innerWidth) / 2;
-      value = Math.min(limit, Math.max(Math.min(vertical ? 220 : 240, limit), initial + start - (vertical ? ev.clientY : ev.clientX)));
+      value = Math.min(limit, Math.max(Math.min(vertical ? 220 : 240, limit), initial + (isFullscreen ? (vertical ? ev.clientY : ev.clientX) - start : start - (vertical ? ev.clientY : ev.clientX))));
       set(value);
     };
     const finish = () => {
@@ -186,6 +246,7 @@ export function Room({ ws, onLeave }) {
       }
       setRole(msg.role); session.set('sw_role', msg.role);
       session.set('sw_resume_token', msg.resumeToken || '');
+      rememberRoomIdentity(ws._url,msg.code,msg.returnToken);
       setRoomSettings({chatEnabled: msg.chatEnabled !== false, voiceEnabled: msg.voiceEnabled !== false, hostMuted: !!msg.hostMuted});
       setCode(msg.code);
       setInitialPeers(msg.peers || []);
@@ -203,6 +264,7 @@ export function Room({ ws, onLeave }) {
     const offJoined = ws.on('ROOM_JOINED', msg => {
       setRole(msg.role); session.set('sw_role', msg.role);
       session.set('sw_resume_token', msg.resumeToken || '');
+      rememberRoomIdentity(ws._url,msg.code,msg.returnToken);
       setRoomSettings({chatEnabled: msg.chatEnabled !== false, voiceEnabled: msg.voiceEnabled !== false, hostMuted: !!msg.hostMuted});
       setCode(msg.code);
       setInitialPeers(msg.peers || []);
@@ -233,7 +295,7 @@ export function Room({ ws, onLeave }) {
       setRole(msg.role); session.set('sw_role', msg.role);
       setRoomSettings({chatEnabled: msg.chatEnabled, voiceEnabled: msg.voiceEnabled, hostMuted: msg.hostMuted});
     });
-    const offKicked = ws.on('ROOM_KICKED', msg => { onLeave(); setTimeout(() => window.alert(msg.reason), 0); });
+    const offKicked = ws.on('ROOM_KICKED', msg => { onLeave(msg.reason || 'You were removed by the host.'); });
     return () => { offCreated(); offJoined(); offError(); offSettings(); offKicked(); };
   }, [ws, role, onLeave]);
 
@@ -493,16 +555,6 @@ export function Room({ ws, onLeave }) {
 
 
 
-  // Escape exits custom fullscreen — only registered while actually in it,
-  // so it doesn't interfere with anything else Escape might be expected to
-  // do elsewhere in the room.
-  useEffect(() => {
-    if (!isFullscreen) return;
-    function onKey(e) { if (e.key === 'Escape' && !['INPUT','TEXTAREA'].includes(e.target.tagName)) setIsFullscreen(false); }
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [isFullscreen]);
-
   const isHost = role === 'host';
 
   // Whimsy Mode: bounds for where confetti should land, computed fresh
@@ -541,8 +593,8 @@ export function Room({ ws, onLeave }) {
 
       {/* Subtle ambient background */}
       <div className="floral-bg" style={{ opacity:0.4 }} />
-      <FloralDeco />
-      {!liteEffects && <ConfettiLayer confettiKey={whimsy.confettiKey} bounds={confettiBounds} />}
+      {!liteEffects && !isFullscreen && <FloralDeco />}
+      {!isFullscreen && !liteEffects && <ConfettiLayer confettiKey={whimsy.confettiKey} bounds={confettiBounds} />}
       {/* Whimsy Mode's ambient polka-dot layer — spans the whole window
           (this root div is already position:relative), not just the
           sidebar. This also solves "don't show over the video" for free:
@@ -553,10 +605,11 @@ export function Room({ ws, onLeave }) {
       {whimsy.enabled && !liteEffects && !isFullscreen && <AmbientParticles count={14} />}
 
       {/* ── Header ─────────────────────────────────────────────────────────── */}
-      <header className="app-header" style={{
+      <Movable destination={overlayRoot}><header data-overlay-hit className="app-header" onMouseEnter={()=>setTopHeld(true)} onMouseLeave={()=>setTopHeld(false)} onFocus={()=>setTopHeld(true)} onBlur={e=>{if(!e.currentTarget.contains(e.relatedTarget))setTopHeld(false);}} style={{
         height:52, display:'flex', alignItems:'center', justifyContent:'space-between',
         padding:'0 16px', flexShrink:0, position:'relative', zIndex:30,
-        backdropFilter:'blur(16px)',
+        backdropFilter:'blur(16px)', ...chromeStyle(true),
+        ...(isFullscreen && !overlayRoot ? {display:'none'} : {}),
       }}>
         <div style={{ display:'flex', alignItems:'center', gap:10 }}>
           <span className="font-logo" style={{ fontSize:16, color:'var(--color-primary)', letterSpacing:'-0.01em' }}>
@@ -582,7 +635,7 @@ export function Room({ ws, onLeave }) {
           {/* "Show me around" — same purpose and pattern as Lobby.jsx's
               help button, just covering the in-room controls instead of
               the join/create flow. Manual trigger only, no auto-show. */}
-          <button onClick={() => setShowTour(true)} title="Show me around"
+          <button onClick={() => {if(isFullscreen)window.syncwatch?.playback?.exitFullscreen();setShowTour(true);}} title="Show me around"
             style={{ background:'none', border:'none', cursor:'pointer', color:'var(--color-on-surface-variant)', display:'flex', padding:5, borderRadius:'50%', transition:'all 0.15s' }}
             onMouseEnter={e=>{e.currentTarget.style.background='rgba(167,46,74,0.08)';e.currentTarget.style.color='var(--color-primary)';}}
             onMouseLeave={e=>{e.currentTarget.style.background='none';e.currentTarget.style.color='var(--color-on-surface-variant)';}}
@@ -629,83 +682,83 @@ export function Room({ ws, onLeave }) {
           {/* Rightmost item in the bar, per request. anchorSafe keeps its
               dropdown from opening over the video (see bug #4 fix). */}
           <div id="tour-theme-switcher">
-            <ThemeSwitcher anchorSafe />
+            {!isFullscreen && <ThemeSwitcher anchorSafe onEditor={setThemeEditing} />}
           </div>
         </div>
-      </header>
+      </header></Movable>
 
       {/* ── Banners ─────────────────────────────────────────────────────────── */}
-      {connLost && (
-        <div style={{ padding:'7px 16px', background:'rgba(245,158,11,0.12)', borderBottom:'1px solid rgba(245,158,11,0.3)', fontSize:12, color:'#92400e', display:'flex', alignItems:'center', gap:8, flexShrink:0, zIndex:10, position:'relative' }}>
+      {!isFullscreen && connLost && (
+        <div style={{ padding:'7px 16px', background:'rgba(245,158,11,0.12)', borderBottom:'1px solid rgba(245,158,11,0.3)', fontSize:12, color:'var(--color-warning)', display:'flex', alignItems:'center', gap:8, flexShrink:0, zIndex:10, position:'relative' }}>
           <span className="material-symbols-outlined" style={{ fontSize:16 }}>wifi_off</span>
           Connection lost — reconnecting…
         </div>
       )}
-      {codeChanged && isHost && (
+      {!isFullscreen && codeChanged && isHost && (
         <div style={{ padding:'9px 16px', background:'rgba(167,46,74,0.12)', borderBottom:'1px solid rgba(167,46,74,0.3)', fontSize:12, color:'var(--color-primary)', display:'flex', alignItems:'center', gap:8, flexShrink:0, zIndex:10, position:'relative', fontWeight:600 }}>
           <span className="material-symbols-outlined" style={{ fontSize:16 }}>autorenew</span>
           The server restarted, so your room got a <strong>new code: {code}</strong> — re-share it with your friends.
           <button onClick={() => setCodeChanged(false)} style={{ marginLeft:'auto', background:'none', border:'none', cursor:'pointer', color:'var(--color-primary)', fontSize:16, padding:0 }}>✕</button>
         </div>
       )}
-      {joinError && (
-        <div style={{ padding:'9px 16px', background:'rgba(186,26,26,0.1)', borderBottom:'1px solid rgba(186,26,26,0.3)', fontSize:12, color:'#93000a', display:'flex', alignItems:'center', gap:8, flexShrink:0, zIndex:10, position:'relative', fontWeight:600 }}>
+      {!isFullscreen && joinError && (
+        <div style={{ padding:'9px 16px', background:'rgba(186,26,26,0.1)', borderBottom:'1px solid rgba(186,26,26,0.3)', fontSize:12, color:'var(--color-error)', display:'flex', alignItems:'center', gap:8, flexShrink:0, zIndex:10, position:'relative', fontWeight:600 }}>
           <span className="material-symbols-outlined" style={{ fontSize:16 }}>error</span>
           {joinError} The host may have restarted their server — ask them for the new room code.
-          <button onClick={onLeave} style={{ marginLeft:'auto', fontSize:11, fontWeight:700, padding:'3px 12px', background:'rgba(186,26,26,0.15)', border:'none', borderRadius:6, color:'#93000a', cursor:'pointer' }}>
+          <button onClick={onLeave} style={{ marginLeft:'auto', fontSize:11, fontWeight:700, padding:'3px 12px', background:'rgba(186,26,26,0.15)', border:'none', borderRadius:6, color:'var(--color-error)', cursor:'pointer' }}>
             Back to lobby
           </button>
         </div>
       )}
-      {loadFailed && isHost && (
-        <div style={{ padding:'9px 16px', background:'rgba(245,158,11,0.12)', borderBottom:'1px solid rgba(245,158,11,0.3)', fontSize:12, color:'#92400e', display:'flex', alignItems:'center', gap:8, flexShrink:0, zIndex:10, position:'relative', flexWrap:'wrap' }}>
+      {!isFullscreen && loadFailed && isHost && (
+        <div style={{ padding:'9px 16px', background:'rgba(245,158,11,0.12)', borderBottom:'1px solid rgba(245,158,11,0.3)', fontSize:12, color:'var(--color-warning)', display:'flex', alignItems:'center', gap:8, flexShrink:0, zIndex:10, position:'relative', flexWrap:'wrap' }}>
           <span className="material-symbols-outlined" style={{ fontSize:16 }}>wifi_off</span>
           <strong>This embed failed to load.</strong> Free embed/mirror sites are often genuinely
           unreliable — this is usually their server, not a SyncWatch problem. Worth trying:
           <strong>Reload</strong> (often just works on retry), a different mirror/source for the
           same movie, or disabling an ad blocker if you have one — some embeds break under
           aggressive blocking.
-          <button onClick={reloadStream} style={{ fontSize:11, fontWeight:700, padding:'3px 12px', background:'rgba(245,158,11,0.18)', border:'none', borderRadius:6, color:'#92400e', cursor:'pointer' }}>
+          <button onClick={reloadStream} style={{ fontSize:11, fontWeight:700, padding:'3px 12px', background:'rgba(245,158,11,0.18)', border:'none', borderRadius:6, color:'var(--color-warning)', cursor:'pointer' }}>
             Try again
           </button>
-          <button onClick={() => setLoadFailed(false)} style={{ marginLeft:'auto', background:'none', border:'none', cursor:'pointer', color:'#92400e', fontSize:16, padding:0 }}>✕</button>
+          <button onClick={() => setLoadFailed(false)} style={{ marginLeft:'auto', background:'none', border:'none', cursor:'pointer', color:'var(--color-warning)', fontSize:16, padding:0 }}>✕</button>
         </div>
       )}
-      {sync.videoNotFound && isHost && (
+      {!isFullscreen && sync.videoNotFound && isHost && (
         // Phase 4: distinct failure mode from loadFailed above — the page
         // itself loaded fine (no network/frame error), but no <video>
         // element was ever found on it after a ~10s search. Electron-only:
         // the browser/bridge path has its own separate detection for this
         // via checkBridge's ping/pong, covered by the bridgeWarning banner.
-        <div style={{ padding:'9px 16px', background:'rgba(245,158,11,0.12)', borderBottom:'1px solid rgba(245,158,11,0.3)', fontSize:12, color:'#92400e', display:'flex', alignItems:'center', gap:8, flexShrink:0, zIndex:10, position:'relative', flexWrap:'wrap' }}>
+        <div style={{ padding:'9px 16px', background:'rgba(245,158,11,0.12)', borderBottom:'1px solid rgba(245,158,11,0.3)', fontSize:12, color:'var(--color-warning)', display:'flex', alignItems:'center', gap:8, flexShrink:0, zIndex:10, position:'relative', flexWrap:'wrap' }}>
           <span className="material-symbols-outlined" style={{ fontSize:16 }}>videocam_off</span>
           <strong>This page loaded, but no video was found on it.</strong> The site may need you to
           click play manually first, pick a different source/server on the page itself, or it's
           just not a supported embed. Worth trying <strong>Reload</strong>, or a different mirror.
-          <button onClick={reloadStream} style={{ fontSize:11, fontWeight:700, padding:'3px 12px', background:'rgba(245,158,11,0.18)', border:'none', borderRadius:6, color:'#92400e', cursor:'pointer' }}>
+          <button onClick={reloadStream} style={{ fontSize:11, fontWeight:700, padding:'3px 12px', background:'rgba(245,158,11,0.18)', border:'none', borderRadius:6, color:'var(--color-warning)', cursor:'pointer' }}>
             Try again
           </button>
-          <button onClick={() => sync.setVideoNotFound(false)} style={{ marginLeft:'auto', background:'none', border:'none', cursor:'pointer', color:'#92400e', fontSize:16, padding:0 }}>✕</button>
+          <button onClick={() => sync.setVideoNotFound(false)} style={{ marginLeft:'auto', background:'none', border:'none', cursor:'pointer', color:'var(--color-warning)', fontSize:16, padding:0 }}>✕</button>
         </div>
       )}
-      {bridgeWarning && (
-        <div style={{ padding:'7px 16px', background:'rgba(255,218,214,0.95)', borderBottom:'1px solid rgba(186,26,26,0.2)', fontSize:12, color:'#93000a', display:'flex', alignItems:'flex-start', gap:8, flexShrink:0, zIndex:10, position:'relative', flexWrap:'wrap' }}>
+      {!isFullscreen && bridgeWarning && (
+        <div style={{ padding:'7px 16px', background:'var(--color-surface)', borderBottom:'1px solid rgba(186,26,26,0.2)', fontSize:12, color:'var(--color-error)', display:'flex', alignItems:'flex-start', gap:8, flexShrink:0, zIndex:10, position:'relative', flexWrap:'wrap' }}>
           <span className="material-symbols-outlined" style={{ fontSize:16, marginTop:1 }}>extension_off</span>
           <div>
             <div><strong>Bridge not detected</strong> — play/pause/seek won't control the video without it.</div>
             <div style={{ marginTop:4, fontWeight:500 }}>
-              Two common causes: {streamHostname ? <>this site (<code style={{ background:'rgba(186,26,26,0.1)', padding:'1px 6px', borderRadius:4 }}>{streamHostname}</code>) isn't in the bridge's list yet — <a href="/install-bridge.html#add-domain" target="_blank" style={{ color:'#93000a', fontWeight:700 }}>add it in 30s</a> — </> : <>the embed domain isn't in the bridge's list — <a href="/install-bridge.html" target="_blank" style={{ color:'#93000a', fontWeight:700 }}>install guide</a> — </>}
+              Two common causes: {streamHostname ? <>this site (<code style={{ background:'rgba(186,26,26,0.1)', padding:'1px 6px', borderRadius:4 }}>{streamHostname}</code>) isn't in the bridge's list yet — <a href="/install-bridge.html#add-domain" target="_blank" style={{ color:'var(--color-error)', fontWeight:700 }}>add it in 30s</a> — </> : <>the embed domain isn't in the bridge's list — <a href="/install-bridge.html" target="_blank" style={{ color:'var(--color-error)', fontWeight:700 }}>install guide</a> — </>}
               <strong>or</strong> the site itself blocks being shown in any iframe at all (a security setting called X-Frame-Options).
               If the screen shows a Chrome "refused to connect" page rather than a real video, it's the second one — that's the
               site's own deliberate choice, not something we can fix on our end. Try a different mirror or source for the same movie.
             </div>
           </div>
-          <button onClick={() => setBridgeWarning(false)} style={{ marginLeft:'auto', background:'none', border:'none', cursor:'pointer', color:'#93000a', fontSize:16, padding:0 }}>✕</button>
+          <button onClick={() => setBridgeWarning(false)} style={{ marginLeft:'auto', background:'none', border:'none', cursor:'pointer', color:'var(--color-error)', fontSize:16, padding:0 }}>✕</button>
         </div>
       )}
 
       {/* ── URL bar (host only) ─────────────────────────────────────────────── */}
-      {isHost && (
+      {!isFullscreen && isHost && (
         <div id="tour-url-bar" style={{
           display:'flex', gap:10, padding:'9px 14px', flexShrink:0, position:'relative', zIndex:10,
           background:'var(--color-surface-container-lowest)',
@@ -713,13 +766,13 @@ export function Room({ ws, onLeave }) {
         }}>
           <div style={{ flex:1, position:'relative' }}>
             <span className="material-symbols-outlined" style={{ position:'absolute', left:11, top:'50%', transform:'translateY(-50%)', color:'var(--color-outline)', fontSize:17, pointerEvents:'none' }}>link</span>
-            <input ref={streamUrlRef} className={`sw-input${whimsy.enabled ? ' whimsy-rainbow' : ''}`}
+            <input ref={streamUrlRef} className={`sw-input${whimsy.enabled && !liteEffects ? ' whimsy-rainbow' : ''}`}
               placeholder="Paste embed URL — e.g. https://vidsrc.to/embed/movie/tt0111161"
               style={{ paddingLeft:35, fontSize:13 }}
               onKeyDown={e => e.key === 'Enter' && loadStream()} />
           </div>
-          <button onClick={loadStream} className={whimsy.enabled ? 'whimsy-rainbow' : ''}
-            style={{ padding:'9px 20px', background:'var(--color-primary)', color:'#fff', border:'none', borderRadius:8, fontWeight:700, fontSize:13, cursor:'pointer', display:'flex', alignItems:'center', gap:6, whiteSpace:'nowrap', transition:'all 0.2s', boxShadow:'0 2px 10px color-mix(in srgb, var(--color-primary) 25%, transparent)' }}
+          <button onClick={loadStream} className={whimsy.enabled && !liteEffects && !isFullscreen ? 'whimsy-rainbow' : ''}
+            style={{ padding:'9px 20px', background:'var(--color-primary)', color:'var(--color-on-primary)', border:'none', borderRadius:8, fontWeight:700, fontSize:13, cursor:'pointer', display:'flex', alignItems:'center', gap:6, whiteSpace:'nowrap', transition:'all 0.2s', boxShadow:'0 2px 10px color-mix(in srgb, var(--color-primary) 25%, transparent)' }}
             onMouseEnter={e => { e.currentTarget.style.opacity='0.88'; e.currentTarget.style.transform='translateY(-1px)'; }}
             onMouseLeave={e => { e.currentTarget.style.opacity='1'; e.currentTarget.style.transform='translateY(0)'; }}
           >
@@ -744,7 +797,7 @@ export function Room({ ws, onLeave }) {
         {/* Player column */}
         <div style={
           isFullscreen
-            ? { position:'fixed', inset:0, zIndex:1000, display:'flex', flexDirection:'column', background:'var(--color-background)', paddingRight: sync.isElectron && floatingOpen ? 'calc(min(' + floatWidth + 'px, 50vw) + 24px)' : 0 }
+            ? { position:'fixed', inset:0, zIndex:1000, display:'flex', flexDirection:'column', background:'var(--color-background)', paddingRight:0 }
             : { flex:1, display:'flex', flexDirection:'column', minWidth:0 }
         }>
 
@@ -784,19 +837,19 @@ export function Room({ ws, onLeave }) {
           </div>
 
           {/* Controls */}
-          <div className={`player-controls ${isFullscreen ? "fullscreen-controls" : ""}`} style={{ display:'flex', alignItems:'center', justifyContent:'space-between', padding:'9px 14px', flexShrink:0, background:'var(--color-surface-container-lowest)', borderTop:'1px solid rgba(222,191,194,0.2)', gap:8 }}>
-            <div id="tour-play-pause" style={{ display:'flex', gap:2 }}>
+          <Movable destination={overlayRoot}><div data-overlay-hit className={`player-controls ${isFullscreen ? "fullscreen-controls" : ""}`} onMouseEnter={()=>setBottomHeld(true)} onMouseLeave={()=>setBottomHeld(false)} onFocus={()=>setBottomHeld(true)} onBlur={e=>{if(!e.currentTarget.contains(e.relatedTarget))setBottomHeld(false);}} style={{ display:'grid', gridTemplateColumns:'1fr auto 1fr', alignItems:'center', padding:'9px 14px', flexShrink:0, background:'var(--color-surface-container-lowest)', borderTop:'1px solid rgba(222,191,194,0.2)', gap:8, ...chromeStyle(false), ...(isFullscreen && !overlayRoot ? {display:'none'} : {}) }}>
+            <div id="tour-play-pause" style={{ display:'flex', gap:2, gridColumn:2, gridRow:1 }}>
               <button onClick={sync.isPlaying ? sync.sendPause : sync.sendPlay} title={sync.isPlaying ? 'Pause (Space)' : 'Play (Space)'}
-                className={whimsy.enabled ? 'whimsy-rainbow' : ''}
+                className={whimsy.enabled && !liteEffects && !isFullscreen ? 'whimsy-rainbow' : ''}
                 style={{ background:'none', border:'none', cursor:'pointer', padding:4, borderRadius:'50%', color:'var(--color-primary)', display:'flex', transition:'transform 0.15s' }}
                 onMouseEnter={e=>e.currentTarget.style.transform='scale(1.12)'}
                 onMouseLeave={e=>e.currentTarget.style.transform='scale(1)'}
               ><span className="material-symbols-outlined" style={{fontSize:34}}>{sync.isPlaying ? 'pause_circle' : 'play_circle'}</span></button>
             </div>
-            <div id="tour-seek-buttons" style={{ display:'flex', gap:4 }}>
+            <div id="tour-seek-buttons" style={{ display:'flex', gap:4, gridColumn:1, gridRow:1, flexWrap:'wrap' }}>
               {[{icon:'replay_30',d:-30,l:'-30s'},{icon:'replay_10',d:-10,l:'-10s'},{icon:'forward_10',d:+10,l:'+10s'},{icon:'forward_30',d:+30,l:'+30s'}].map(({icon,d,l})=>(
                 <button key={icon} onClick={()=>sync.sendSeek(d)} title={l}
-                  className={whimsy.enabled ? 'whimsy-rainbow' : ''}
+                  className={whimsy.enabled && !liteEffects && !isFullscreen ? 'whimsy-rainbow' : ''}
                   style={{ background:'none', border:'none', cursor:'pointer', display:'flex', flexDirection:'column', alignItems:'center', gap:1, padding:'4px 6px', borderRadius:8, color:'var(--color-on-surface-variant)', transition:'all 0.15s' }}
                   onMouseEnter={e=>{e.currentTarget.style.background='rgba(167,46,74,0.07)';e.currentTarget.style.color='var(--color-primary)';}}
                   onMouseLeave={e=>{e.currentTarget.style.background='none';e.currentTarget.style.color='var(--color-on-surface-variant)';}}
@@ -806,62 +859,54 @@ export function Room({ ws, onLeave }) {
                 </button>
               ))}
             </div>
-            <div style={{ display:'flex', alignItems:'center', gap:8 }}>
-              <span className="player-shortcuts" style={{ fontSize:10, color:'var(--color-outline)', opacity:0.7 }}>Space · ←→ · Shift+←→</span>
+            <div style={{ display:'flex', alignItems:'center', justifyContent:'flex-end', gap:8, gridColumn:3,gridRow:1 }}>
               <span
                 title={'Space — Play / Pause\n← / →  — Seek 10 seconds\nShift + ← / →  — Seek 30 seconds'}
                 style={{ display:'flex', cursor:'help', color:'var(--color-on-surface-variant)', opacity:0.75 }}
               >
                 <span className="material-symbols-outlined" style={{ fontSize:16 }}>info</span>
               </span>
-              {/* Custom fullscreen (CSS-driven), not the native Fullscreen API.
-                  requestFullscreen() used to be called on the placeholder
-                  <div> that Player.jsx positions the real WebContentsView
-                  over — the actual video (a separate native view, not part
-                  of this DOM at all) never followed it into fullscreen, and
-                  worse, entering/exiting native fullscreen on an unrelated
-                  empty element left the whole renderer's layout in a broken
-                  state until a manual window resize forced a relayout —
-                  the exact "UI vanishes after exiting fullscreen" bug.
-                  Toggling isFullscreen instead just changes real CSS layout
-                  (see the player column's style above), which Player.jsx's
-                  existing bounds-tracking loop picks up and reports to the
-                  native view automatically — no separate fix needed there. */}
-              <button className={`chat-bubble-toggle ${isFullscreen ? "floating-chat-icon" : ""}`} title={panelOpen ? 'Collapse chat' : 'Open chat'} aria-expanded={panelOpen} onClick={toggleChat}><span className="material-symbols-outlined">{panelOpen ? 'chat_bubble' : 'chat'}</span></button>
-              <button id="tour-fullscreen-btn" title={isFullscreen ? 'Exit fullscreen (Esc)' : 'Fullscreen'} onClick={() => setIsFullscreen(f => !f)}
-                className={whimsy.enabled ? 'whimsy-rainbow' : ''}
-                style={{ background:'none', border:'none', cursor:'pointer', color:'var(--color-on-surface-variant)', display:'flex', padding:4, borderRadius:6, transition:'all 0.15s' }}
-                onMouseEnter={e=>{e.currentTarget.style.background='rgba(167,46,74,0.07)';e.currentTarget.style.color='var(--color-primary)';}}
-                onMouseLeave={e=>{e.currentTarget.style.background='none';e.currentTarget.style.color='var(--color-on-surface-variant)';}}
-              ><span className="material-symbols-outlined" style={{fontSize:20}}>{isFullscreen ? 'fullscreen_exit' : 'fullscreen'}</span></button>
+              {!isFullscreen && <button className="chat-bubble-toggle" title={panelOpen?'Collapse chat':'Open chat'} aria-expanded={panelOpen} onClick={toggleChat}><span className="material-symbols-outlined">chat</span>{unread>0&&<span className="unread-count">{unread}</span>}</button>}
+              {isFullscreen && <button id="tour-fullscreen-btn" className="room-control-button" title="Collapse controls" onClick={()=>{setPinnedHidden(true);setBottomHeld(false);}}><span className="material-symbols-outlined">expand_more</span></button>}
             </div>
-          </div>
+          </div></Movable>
         </div>
+        {isFullscreen && overlayRoot && <Movable destination={overlayRoot}>
+          <button data-overlay-hit className="chat-bubble-toggle floating-chat-icon" style={place(bubblePos,42,42)}
+            onPointerDown={e=>dragStart(e,setBubblePos,toggleChat)}
+            onClick={e=>{if(e.detail===0)toggleChat();}}
+            aria-label={floatingOpen?'Collapse chat':'Open chat'} aria-expanded={floatingOpen}>
+            <span className="material-symbols-outlined">chat</span>{unread>0&&<span className="unread-count">{unread}</span>}
+          </button>
+          {pinnedHidden && edge==='bottom' && <button data-overlay-hit className="room-control-button fullscreen-restore" onClick={()=>setPinnedHidden(false)} title="Show controls">⌃</button>}
+        </Movable>}
 
         {/* Sidebar */}
-        <aside ref={sidebarRef} className={`room-chat-side ${isFullscreen ? 'floating' : ''} ${panelOpen ? '' : 'closed'} ${resizing ? 'resizing' : ''}`}
-          aria-hidden={!panelOpen} style={{width: `min(${panelWidth}px, 50vw)`, ...(isFullscreen ? {height: `min(${floatHeight}px, 50vh)`} : {})}}>
+        <Movable destination={overlayRoot}><aside data-overlay-hit ref={sidebarRef} className={`room-chat-side ${isFullscreen ? 'floating' : ''} ${panelOpen ? '' : 'closed'} ${resizing ? 'resizing' : ''}`}
+          aria-hidden={!panelOpen} style={{width: `min(${panelWidth}px, 50vw)`, ...(isFullscreen ? {height: `min(${floatHeight}px, 50vh)`, ...place(chatPos,Math.min(floatWidth,window.innerWidth/2),Math.min(floatHeight,window.innerHeight/2)), ...(!overlayRoot?{display:'none'}:{})} : {})}}>
           <div className="chat-resize" onPointerDown={e => resizePanel(e)} title="Drag to resize chat" />
           {isFullscreen && <div className="chat-resize-vertical" onPointerDown={e => resizePanel(e,true)} title="Drag to resize chat height" />}
-          <div className="chat-panel-header"><strong>Room chat</strong><ConnectionQuality {...quality} compact />
+          <div className="chat-panel-header" onPointerDown={isFullscreen?e=>dragStart(e,setChatPos):undefined}><strong>Room chat</strong><ConnectionQuality {...quality} compact />
             <button onClick={toggleChat} title="Collapse chat">✕</button>
           </div>
-          <div className="chat-panel-settings chat-extra">
-            <label>Whimsy bubbles <select aria-label="Whimsy bubbles" value={rainbowMode} onChange={e => {setRainbowMode(e.target.value);localStorage.setItem('sw_chat_rainbow', e.target.value);}}>
+          <details className="chat-config chat-extra"><summary>Chat settings</summary><div className="chat-panel-settings">
+            <label>Message color cycle <select aria-label="Message color cycle" value={rainbowMode} onChange={e => {setRainbowMode(e.target.value);localStorage.setItem('sw_chat_rainbow', e.target.value);}}>
               <option value="all">Everyone</option><option value="self">Mine only</option><option value="off">Off</option>
             </select></label>
             <label><input type="checkbox" checked={liteEffects} onChange={e => {setLiteEffects(e.target.checked);localStorage.setItem('sw_lite_effects', e.target.checked?'1':'0');}} /> Low effects</label>
+            <label><input type="checkbox" checked={peerLatency} onChange={e=>{setPeerLatency(e.target.checked);localStorage.setItem('sw_peer_latency',e.target.checked?'1':'0');}}/> Peer latency values</label>
+            <label><input type="checkbox" checked={voiceFilter} onChange={e=>{setVoiceFilter(e.target.checked);localStorage.setItem('sw_voice_filter',e.target.checked?'on':'off');}}/> Voice filtering (next voice join)</label>
           </div>
           {isHost && <div className="chat-panel-settings chat-extra">
             <button className="room-control-button" onClick={() => moderate('chat', !roomSettings.chatEnabled)}>{roomSettings.chatEnabled ? 'Disable chat' : 'Enable chat'}</button>
             <button className="room-control-button" onClick={() => moderate('voice', !roomSettings.voiceEnabled)}>{roomSettings.voiceEnabled ? 'Disable voice' : 'Enable voice'}</button>
-          </div>}
+          </div>}</details>
           {panelOpen && whimsy.enabled && !liteEffects && <WhimsySprites />}
           {panelOpen && whimsy.enabled && !liteEffects && <FloatingReactions bursts={whimsy.bursts} />}
-          <PeerList ws={ws} code={code} role={role} myId={myId} initialPeers={initialPeers} myVoiceJoined={voice.micActive} myVoiceMuted={voice.muted} moderate={moderate} {...quality} />
+          <details className="chat-viewers chat-extra"><summary>Viewers / moderation</summary><PeerList confirmAction={confirmAction} showLatency={peerLatency} ws={ws} code={code} role={role} myId={myId} initialPeers={initialPeers} myVoiceJoined={voice.micActive} myVoiceMuted={voice.muted} moderate={moderate} {...quality} /></details>
           <div className="chat-extra"><VoiceBar {...voice} {...roomSettings} /></div>
-          <ChatPanel messages={chat.messages} sendMessage={chat.sendMessage} onReact={whimsy.sendReaction} whimsyEnabled={whimsy.enabled} rainbowMode={rainbowMode} chatEnabled={roomSettings.chatEnabled} visible={panelOpen} liteEffects={liteEffects} />
-        </aside>
+          <ChatPanel messages={chat.messages} sendMessage={chat.sendMessage} onMessageReact={chat.reactToMessage} onReact={whimsy.sendReaction} whimsyEnabled={whimsy.enabled} rainbowMode={rainbowMode} chatEnabled={roomSettings.chatEnabled} visible={panelOpen} liteEffects={liteEffects} />
+        </aside></Movable>
       </div>
 
       {/* Not tied to Whimsy Mode — join/leave awareness is a general room
@@ -869,6 +914,8 @@ export function Room({ ws, onLeave }) {
           are on, unlike FloatingReactions/WhimsySprites above. */}
       <JoinLeaveToast ws={ws} />
 
+      {!isFullscreen && confirmation && <RoomDialog title="Confirm room action" message={confirmation.message} acceptLabel="Confirm" cancelLabel="Cancel" onAccept={()=>{confirmation.action();setConfirmation(null);}} onCancel={()=>setConfirmation(null)}/>}
+      {!isFullscreen && !confirmation && !themeEditing && !showTour && requestAdmission && <RoomDialog key={requestAdmission.id} title="Rejoin request" message={requestAdmission.name+' was removed and wants to rejoin.'} acceptLabel="Admit" cancelLabel="Keep out" onAccept={()=>{ws.send({type:'ROOM_ADMISSION_DECIDE',requestId:requestAdmission.id,allow:true});setAdmissions(prev=>prev.filter(p=>p.id!==requestAdmission.id));}} onCancel={()=>{ws.send({type:'ROOM_ADMISSION_DECIDE',requestId:requestAdmission.id,allow:false});setAdmissions(prev=>prev.filter(p=>p.id!==requestAdmission.id));}}/>}
       {showTour && (
         <HelpTour steps={tourSteps} onClose={() => setShowTour(false)} />
       )}
@@ -930,12 +977,12 @@ const tourSteps = [
     text: 'Jump backward or forward — also synced for everyone. The arrow keys do ±10s, Shift+arrow does ±30s.',
   },
   {
-    selector: '#tour-fullscreen-btn',
+    selector: '#tour-play-pause',
     title: 'Fullscreen',
-    text: 'Expands the player to fill the whole window. Esc exits.',
+    text: 'Use the embedded player’s own fullscreen control. Move to the top or bottom to reveal SyncWatch controls; Esc exits.',
   },
   {
-    selector: '#tour-peer-list',
+    selector: '.chat-viewers summary',
     title: 'Viewers',
     text: 'Everyone currently in the room — the host is marked, and the green dot means they\'re connected.',
   },

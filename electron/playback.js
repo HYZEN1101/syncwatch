@@ -304,7 +304,7 @@ let initialized = false;
 // fast. If the cache is missing (first run, or after an update) it falls
 // back to fetching fresh, which needs the user's own internet connection —
 // same as any real ad blocker's filter-list updates.
-async function setupAdBlocking(webContentsSession) {
+async function loadAdBlocker() {
   const cachePath = path.join(app.getPath('userData'), 'adblock-engine-cache.bin');
 
   let blocker;
@@ -332,25 +332,63 @@ async function setupAdBlocking(webContentsSession) {
     return;
   }
 
-  blocker.enableBlockingInSession(webContentsSession);
-  console.log('[ad-block] active for the playback view');
+  return blocker;
 }
 
 
 // Keep the heavyweight native renderer absent until a stream is actually loaded.
-let adBlockSetupStarted = false;
+let blockerPending = null;
+function getAdBlocker() {
+  if (!blockerPending) blockerPending=loadAdBlocker().finally(()=>{blockerPending=null;});
+  return blockerPending;
+}
 function createPlaybackController(win) {
   if (initialized) throw new Error('Playback controller already initialized');
   initialized = true;
   let view = null;
+  let activeBlocker=null;
+  let blockerSession=null;
   let bounds = { x:0, y:0, width:0, height:0 };
   let generation = 0;
   let viewPartition = null;
+  let fullscreen = false;
+  let obscured = false;
+  function notifyFullscreen() {
+    if (!win.isDestroyed()) win.webContents.send('playback:fullscreen', {active:fullscreen, overlayAllowed:viewPartition !== 'persist:youtube-playback'});
+  }
+  function updateBounds() {
+    if (!view || win.isDestroyed()) return;
+    const size = fullscreen ? win.getContentBounds() : null;
+    view.setBounds(size ? {x:0,y:0,width:size.width,height:size.height} : bounds);
+    view.setVisible?.(!obscured);
+  }
+  function changeFullscreen(next) {
+    if (fullscreen === next) return;
+    fullscreen = next;
+    if(!win.isDestroyed()){win.setFullScreen?.(next);updateBounds();notifyFullscreen();}
+  }
+  win.on('resize', updateBounds);
+  win.on('enter-full-screen', () => { if (fullscreen) {updateBounds(); notifyFullscreen();} });
+  win.on('leave-full-screen', () => {
+    if (fullscreen) { fullscreen=false; updateBounds(); notifyFullscreen(); void exitHtmlFullscreen(); }
+  });
+  async function exitHtmlFullscreen() {
+    const current=view;
+    if(!current || current.webContents.isDestroyed())return;
+    let frames=[];try{frames=current.webContents.mainFrame?.framesInSubtree||[];}catch{}
+    for(const frame of frames){if(view!==current)return;try{await frame.executeJavaScript('document.fullscreenElement && document.exitFullscreen()');}catch{}}
+  }
   let installPending = null;
   function release() {
+    changeFullscreen(false);
+    obscured=false;
     generation++;
     const old = view;
     view = null;
+    if(activeBlocker && blockerSession){
+      try{activeBlocker.disableBlockingInSession(blockerSession);}catch{}
+    }
+    activeBlocker=null;blockerSession=null;
     viewPartition = null;
     if (!old) return;
     try { win.contentView.removeChildView(old); } catch {}
@@ -371,12 +409,18 @@ function createPlaybackController(win) {
       callback(!['media','display-capture'].includes(permission)));
     contents.session.setPermissionCheckHandler((_contents, permission) => permission !== 'media');
     contents.setWindowOpenHandler(() => ({ action:'deny' }));
-    if (partition === 'persist:playback' && !adBlockSetupStarted) {
-      adBlockSetupStarted = true;
-      setupAdBlocking(contents.session).catch(e => console.warn('[ad-block]', e.message));
+    if (partition === 'persist:playback') {
+      getAdBlocker().then(blocker=>{
+        if (!blocker || view!==created || contents.isDestroyed()) return;
+        blocker.enableBlockingInSession(contents.session);
+        activeBlocker=blocker;blockerSession=contents.session;
+        console.log('[ad-block] active for the playback view');
+      }).catch(e=>console.warn('[ad-block] setup failed:',e.message));
     }
     win.contentView.addChildView(created);
-    created.setBounds(bounds);
+    updateBounds();
+    contents.on('enter-html-full-screen', () => { if (view === created) changeFullscreen(true); });
+    contents.on('leave-html-full-screen', () => { if (view === created) changeFullscreen(false); });
     contents.on('ipc-message', (_event, channel, payload) => {
       if (view === created && channel === 'playback:internal-video-event' && !win.isDestroyed())
         win.webContents.send('playback:video-event', payload);
@@ -401,9 +445,15 @@ function createPlaybackController(win) {
     handlers.push(channel);
     ipcMain.handle(channel, (event, ...args) => event.sender === win.webContents ? fn(...args) : {ok:false});
   }
+  handle('playback:set-obscured', value => { obscured=value===true; updateBounds(); return true; });
+  handle('playback:exit-fullscreen', async () => {
+    if (view && fullscreen) await exitHtmlFullscreen();
+    changeFullscreen(false); return true;
+  });
   handle('playback:unload', () => { release(); return true; });
   handle('playback:load-url', async url => {
     if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) return {ok:false,error:'invalid url'};
+    changeFullscreen(false);
     generation++;
     try {
       const options = playbackLoadOptions(url);
@@ -425,11 +475,11 @@ function createPlaybackController(win) {
   handle('playback:set-bounds', rect => {
     if (!rect) return false;
     bounds = { x:Math.round(rect.x || 0), y:Math.round(rect.y || 0), width:Math.max(0,Math.round(rect.width || 0)), height:Math.max(0,Math.round(rect.height || 0)) };
-    view?.setBounds(bounds);
+    updateBounds();
     return true;
   });
   win.on('closed', () => { release(); handlers.forEach(channel => ipcMain.removeHandler(channel)); initialized = false; });
-  return { get view() { return view; }, openDevTools: () => view?.webContents.openDevTools({mode:'detach'}) };
+  return { get isFullscreen(){return fullscreen;}, get view() { return view; }, openDevTools: () => view?.webContents.openDevTools({mode:'detach'}) };
 }
 
 // YouTube requiring the embedding application's identity is distinct from

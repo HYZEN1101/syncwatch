@@ -12,7 +12,7 @@ export function VoiceBar({ micActive, muted, status, toggleMute, joinVoice, join
       display:'flex', alignItems:'center', gap:10,
       padding:'10px 14px',
       borderBottom:'1px solid rgba(222,191,194,0.18)',
-      background:'rgba(255,239,251,0.4)',
+      background:'var(--color-surface-container-high)',
       flexShrink:0,
     }}>
       <button
@@ -22,7 +22,7 @@ export function VoiceBar({ micActive, muted, status, toggleMute, joinVoice, join
         style={{
           width:38, height:38, borderRadius:'50%', border:'none',
           background: btnBg,
-          color:'#fff', cursor:'pointer', flexShrink:0,
+          color:isMuted?'var(--color-on-error)':'var(--color-on-primary)', cursor:'pointer', flexShrink:0,
           display:'flex', alignItems:'center', justifyContent:'center',
           boxShadow: isMuted ? '0 2px 8px rgba(186,26,26,0.3)' : '0 2px 8px rgba(167,46,74,0.25)',
           transition:'all 0.2s',

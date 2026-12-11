@@ -51,10 +51,11 @@ function peerInfo(p) {
 function roomPeers(code, ws) { return [...rooms.get(code).peers].filter(p => p !== ws).map(peerInfo); }
 function snapshot(ws, type) {
   const room = rooms.get(ws.roomCode);
-  return { type, code: ws.roomCode, peerId: ws.id, role: ws.role, resumeToken: ws.member.token,
+  return { type, code: ws.roomCode, peerId: ws.id, role: ws.role, resumeToken: ws.member.token, returnToken:ws.member.returnToken,
     peers: roomPeers(ws.roomCode, ws), iceServers, chatEnabled: room.chatEnabled, voiceEnabled: room.voiceEnabled,
     hostMuted: ws.member.hostMuted, streamUrl: room.streamUrl,
-    chatHistory: room.chatHistory.map(({ memberId, ...m }) => ({ ...m, self: memberId === ws.member.id })),
+    admissions:ws.role==='host'?[...room.admissions.values()].map(p=>({id:p.id,name:p.member.name})):[],
+    chatHistory: room.chatHistory.map(m=>chatFor(m,ws)),
     lastVideoState: room.lastVideoState, whimsyEnabled: room.whimsyEnabled };
 }
 function roomState(code) {
@@ -63,14 +64,51 @@ function roomState(code) {
   for (const peer of room.peers) send(peer, { type: MSG.ROOM_SETTINGS, role: peer.role,
     chatEnabled: room.chatEnabled, voiceEnabled: room.voiceEnabled, hostMuted: peer.member.hostMuted,
     peers: roomPeers(code, peer) });
+  notifyAdmissions(room);
 }
-function leaveRoom(ws, preserveHost = false) {
+function leaveRoom(ws, preserveHost = false, kicked = false) {
   const code = ws.roomCode;
   if (!code) return;
   broadcast(code, { type: MSG.PEER_LEFT, peerId: ws.id, displayName: ws.displayName }, ws);
-  rooms.leave(code, ws, preserveHost);
+  rooms.leave(code, ws, preserveHost, kicked);
   ws.roomCode = null;
   roomState(code);
+}
+
+// Reactions are stored by stable member ID; credentials and internal IDs
+// never leave the server. Each recipient receives its own selected state.
+const MESSAGE_EMOJIS = new Set(['❤️','🔥','✨','😂','😮','👏','👍','😢']);
+function reactionSummary(message,ws) {
+  return Object.entries(message.reactions || {}).map(([emoji,ids])=>({emoji,count:ids.length,self:ids.includes(ws.member.id)}));
+}
+function chatFor(message,ws) {
+  const {memberId,reactions,...publicMessage}=message;
+  return {...publicMessage,self:memberId===ws.member.id,reactions:reactionSummary(message,ws)};
+}
+function notifyAdmissions(room) {
+  if(room.host)send(room.host,{type:'ROOM_ADMISSIONS',requests:[...room.admissions.values()].map(p=>({id:p.id,name:p.member.name}))});
+}
+function clearAdmission(ws, reason) {
+  const pending=ws.pendingAdmission;
+  if(!pending)return;
+  clearTimeout(pending.timer);pending.room.admissions.delete(pending.id);ws.pendingAdmission=null;
+  notifyAdmissions(pending.room);
+  if(reason)send(ws,{type:'ERROR',reason});
+}
+function joinAccepted(ws, code, result) {
+  send(ws, snapshot(ws, ws.role === 'host' ? MSG.ROOM_CREATED : MSG.ROOM_JOINED));
+  if (result.staleEvictedId) broadcast(code, { type: MSG.PEER_LEFT, peerId: result.staleEvictedId, displayName: ws.displayName }, ws);
+  broadcast(code, {type:MSG.PEER_JOINED,...peerInfo(ws),peerId:ws.id},ws);
+  roomState(code);
+}
+function awaitAdmission(ws, code, member) {
+  const room=rooms.get(code);
+  if(!room.host || room.admissions.size>=10 || [...room.admissions.values()].some(p=>p.member===member))
+    return send(ws,{type:'ERROR',reason:'Host unavailable or rejoin request already pending.'});
+  const pending={id:require('crypto').randomUUID(),room,code,member,ws};
+  pending.timer=setTimeout(()=>{member.denyUntil=Date.now()+30000;clearAdmission(ws,'Host approval timed out.');},45000);pending.timer.unref?.();
+  room.admissions.set(pending.id,pending);ws.pendingAdmission=pending;
+  send(ws,{type:'ROOM_ADMISSION_PENDING'});notifyAdmissions(room);
 }
 
 function send(ws, obj) {
@@ -103,6 +141,7 @@ wss.on('connection', (ws) => {
   });
 
   ws.on('close', () => {
+    clearAdmission(ws);
     leaveRoom(ws, true);
   });
 });
@@ -132,6 +171,7 @@ function handle(ws, msg) {
 
     case MSG.CREATE_ROOM:
     case MSG.JOIN_ROOM: {
+      if(ws.pendingAdmission)return;
       if (typeof msg.displayName !== 'string' || !msg.displayName.trim()) return send(ws, { type: MSG.ERROR, reason: 'Name required.' });
       const code = String(msg.code || msg.previousCode || '').trim().toUpperCase().slice(0, 6);
       if (ws.roomCode) {
@@ -146,12 +186,10 @@ function handle(ws, msg) {
         send(ws, snapshot(ws, MSG.ROOM_CREATED));
         return;
       }
-      const result = rooms.join(code, ws, msg.displayName, msg.resumeToken);
+      const result = rooms.join(code, ws, msg.displayName, msg.resumeToken, msg.returnToken);
+      if(result.admission){awaitAdmission(ws,code,result.member);return;}
       if (!result.ok) return send(ws, { type: MSG.ERROR, reason: result.reason });
-      send(ws, snapshot(ws, ws.role === 'host' ? MSG.ROOM_CREATED : MSG.ROOM_JOINED));
-      if (result.staleEvictedId) broadcast(code, { type: MSG.PEER_LEFT, peerId: result.staleEvictedId, displayName: ws.displayName }, ws);
-      broadcast(code, { type: MSG.PEER_JOINED, ...peerInfo(ws), peerId: ws.id }, ws);
-      roomState(code);
+      joinAccepted(ws,code,result);
       break;
     }
     case MSG.PING:
@@ -171,14 +209,24 @@ function handle(ws, msg) {
         if (msg.enabled) target.voiceMuted = true;
       } else if (msg.action === 'kick' && target) {
         send(target, { type: MSG.ROOM_KICKED, reason: 'You were removed by the host.' });
-        leaveRoom(target);
+        leaveRoom(target,false,true);
         return;
       } else return;
       roomState(ws.roomCode);
       break;
     }
 
+    case 'ROOM_ADMISSION_DECIDE': {
+      const room=rooms.get(ws.roomCode);if(!room||room.host!==ws)return;
+      const pending=room.admissions.get(msg.requestId);if(!pending)return;
+      clearAdmission(pending.ws);
+      if(msg.allow!==true){pending.member.denyUntil=Date.now()+30000;send(pending.ws,{type:'ERROR',reason:'Host declined your rejoin request.'});return;}
+      const result=rooms.join(pending.code,pending.ws,pending.member.name,null,pending.member.returnToken,true);
+      if(!result.ok){send(pending.ws,{type:'ERROR',reason:result.reason});return;}
+      joinAccepted(pending.ws,pending.code,result);return;
+    }
     case MSG.LEAVE_ROOM: {
+      clearAdmission(ws);
       leaveRoom(ws);
       break;
     }
@@ -256,6 +304,19 @@ function handle(ws, msg) {
       break;
     }
 
+    case 'CHAT_REACTION': {
+      const room=rooms.get(ws.roomCode);
+      if(!room?.chatEnabled || !room.peers.has(ws) || !MESSAGE_EMOJIS.has(msg.emoji))return;
+      const message=room.chatHistory.find(m=>m.id===msg.messageId);
+      if(!message)return;
+      const reactions=message.reactions ||= {};
+      const ids=reactions[msg.emoji] ||= [];
+      const index=ids.indexOf(ws.member.id);
+      if(index===-1){if(ids.length>=100)return;ids.push(ws.member.id);}else ids.splice(index,1);
+      if(!ids.length)delete reactions[msg.emoji];
+      for(const peer of room.peers)send(peer,{type:'CHAT_REACTION',messageId:message.id,reactions:reactionSummary(message,peer)});
+      break;
+    }
     case MSG.REACTION_BURST: {
       if (!rooms.get(ws.roomCode)?.chatEnabled) return;
       const emoji = String(msg.emoji || '').slice(0, 8); // small cap, just a sanity bound

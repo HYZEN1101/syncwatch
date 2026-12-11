@@ -9,7 +9,7 @@ class RoomManager {
     let code;
     do { code = Array.from({ length: 6 }, () => CODE_ALPHABET[randomInt(CODE_ALPHABET.length)]).join(''); }
     while (this.rooms.has(code));
-    const room = { peers: new Set(), members: new Map(), host: null, hostMember: null,
+    const room = { peers: new Set(), members: new Map(), returning: new Map(), admissions: new Map(), host: null, hostMember: null,
       emptyTimer: null, streamUrl: null, chatHistory: [], lastVideoState: null, whimsyEnabled,
       chatEnabled: true, voiceEnabled: true };
     this.rooms.set(code, room);
@@ -19,8 +19,9 @@ class RoomManager {
     return code;
   }
   newMember(room, name, role = 'watcher') {
-    const member = { id: randomUUID(), token: randomUUID(), name: name.trim().slice(0, 60), role, hostMuted: false };
+    const member = { id: randomUUID(), token: randomUUID(), returnToken:randomUUID(), kicked:false, name: name.trim().slice(0, 60), role, hostMuted: false };
     room.members.set(member.token, member);
+    room.returning.set(member.returnToken,member);
     return member;
   }
   attach(room, code, ws, member) {
@@ -31,18 +32,27 @@ class RoomManager {
     room.peers.add(ws);
     if (member.role === 'host') room.host = ws;
   }
-  join(code, ws, name, token) {
+  join(code, ws, name, token, returnToken, admitted=false) {
     const room = this.rooms.get(code);
     if (!room) return { ok: false, reason: 'Room not found' };
-    const member = token ? room.members.get(token) : null;
+    let member = token ? room.members.get(token) : null;
+    if (!token && returnToken) {
+      member=room.returning.get(returnToken);
+      if(!member)return {ok:false,reason:'Saved room identity expired. Clear it and join again.'};
+      if([...room.peers].some(p=>p.member===member))return {ok:false,reason:'This room identity is already connected.'};
+      if(member.kicked && !admitted){
+        if(member.denyUntil>Date.now())return {ok:false,reason:'Host declined your rejoin request. Please wait before requesting again.'};
+        return {ok:false,admission:true,member};
+      }
+    }
     if (token && !member) return { ok: false, reason: 'Room session expired or removed. Join again from the lobby.' };
     const stale = member && [...room.peers].find(p => p.member === member);
     if (!stale && room.peers.size >= 10) return { ok: false, reason: 'Room full' };
-    if (!member && room.members.size >= 100) {
+    if (!member && room.returning.size >= 100) {
       // Only evict old offline non-host identities; keep active tokens and the host.
-      const old = [...room.members.values()].find(m => m !== room.hostMember && ![...room.peers].some(p => p.member === m));
+      const old = [...room.returning.values()].find(m => m !== room.hostMember && !m.kicked && ![...room.peers].some(p => p.member === m));
       if (!old) return { ok: false, reason: 'Room full' };
-      room.members.delete(old.token);
+      room.members.delete(old.token); room.returning.delete(old.returnToken);
     }
     let staleEvictedId = null;
     if (stale && stale !== ws) {
@@ -50,6 +60,13 @@ class RoomManager {
       room.peers.delete(stale);
       stale.roomCode = null;
       stale.terminate();
+    }
+    if(member && !token) {
+      // A return credential is not a resume credential: rotate the latter,
+      // retaining chat authorship but never returning a revoked socket token.
+      room.members.delete(member.token);
+      member.token=randomUUID(); member.kicked=false; member.denyUntil=0;
+      room.members.set(member.token,member);
     }
     this.attach(room, code, ws, member || this.newMember(room, name));
     return { ok: true, staleEvictedId };
@@ -64,7 +81,7 @@ class RoomManager {
     room.hostMember = target.member;
     return true;
   }
-  leave(code, ws, preserveHost = false) {
+  leave(code, ws, preserveHost = false, kicked = false) {
     const room = this.rooms.get(code);
     if (!room) return;
     room.peers.delete(ws);
@@ -72,7 +89,10 @@ class RoomManager {
       room.host = null;
       if (!preserveHost && room.peers.size) this.transfer(room, [...room.peers][0]);
     }
-    if (!preserveHost && ws.member && ws.member !== room.hostMember) room.members.delete(ws.member.token);
+    if (!preserveHost && ws.member) {
+      room.members.delete(ws.member.token);
+      if(kicked){ws.member.kicked=true;ws.member.role='watcher';ws.member.denyUntil=0;}
+    }
     if (!room.peers.size) {
       clearTimeout(room.emptyTimer);
       room.emptyTimer = setTimeout(() => { if (!room.peers.size) this.rooms.delete(code); }, GRACE_PERIOD_MS);

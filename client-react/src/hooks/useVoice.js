@@ -194,7 +194,9 @@ export function useVoice(ws) {
         pending = true;
         setJoining(true);
         try {
-          const acquired = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+          const filter=localStorage.getItem('sw_voice_filter')!=='off';
+          const audio={echoCancellation:filter,noiseSuppression:filter,autoGainControl:filter};
+          const acquired = await navigator.mediaDevices.getUserMedia({ audio, video: false });
           if (disposed || !allowed()) { acquired.getTracks().forEach(t => t.stop()); return; }
           stream = acquired;
           if (locked()) { isMuted = true; setMuted(true); stream.getAudioTracks().forEach(t => { t.enabled = false; }); }

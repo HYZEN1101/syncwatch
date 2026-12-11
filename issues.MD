@@ -147,7 +147,7 @@ This backlog records reported behavior and requested improvements only. All item
 
 ## Implementation progress
 
-Phase 1: SW-01, SW-02 and SW-04 have initial implementations; SW-05 has profiling instrumentation and initial resource cleanup. All four remain open pending Windows multi-PC acceptance tests and controlled performance measurements. See [Phase 1 handoff](HANDOFF_PHASE_1_BACKLOG.md).
+Initial implementation across phases 1–5 is now present. **All issue checkboxes remain open** until bulk acceptance testing. SW-05 has additional resource release improvements and diagnostics but remains a profiling/optimization investigation. SW-03/SW-06/SW-10 rely on native Electron fullscreen and the owned transparent overlay; actual Windows interaction and fullscreen provider compatibility remain unverified. YouTube direct fullscreen intentionally has no overlay, and web-native iframe fullscreen has no overlay. SW-09 uses a temporarily hidden native playback view while the tour is active (playback is not unloaded). SW-20 is room-scoped approval for recognized returning identities, not an anonymous-user ban system. See [Phase 1 handoff](HANDOFF_PHASE_1_BACKLOG.md) and [bulk test checklist](HANDOFF_BULK_TEST.md).
 
 ## Suggested implementation sequence
 

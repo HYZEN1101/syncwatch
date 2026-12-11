@@ -352,7 +352,7 @@ export function useSync(ws, code, role, onStreamLoaded) {
   // Keyboard shortcuts
   useEffect(() => {
     function onKey(e) {
-      if (e.defaultPrevented || e.target.closest?.('input, textarea, select, button, [contenteditable=true]')) return;
+      if (e.defaultPrevented || document.querySelector('dialog[open]') || e.target.closest?.('input, textarea, select, button, [contenteditable=true]')) return;
       if (e.code === 'Space')      { e.preventDefault(); localPlaying.current ? sendPause() : sendPlay(); }
       if (e.code === 'ArrowLeft')  { e.preventDefault(); sendSeek(e.shiftKey ? -30 : -10); }
       if (e.code === 'ArrowRight') { e.preventDefault(); sendSeek(e.shiftKey ? +30 : +10); }

@@ -23,7 +23,7 @@ export function HelpTour({ steps, onClose }) {
   const [stepIndex, setStepIndex] = useState(0);
   const [rect, setRect] = useState(null);
 
-  const activeSteps = steps.filter(s => document.querySelector(s.selector));
+  const activeSteps = steps.filter(s => document.querySelector(s.selector)?.getClientRects().length);
 
   useEffect(() => {
     function update() {
@@ -53,12 +53,12 @@ export function HelpTour({ steps, onClose }) {
 
   useEffect(() => {
     function onKey(e) {
-      if (e.key === 'Escape') onClose();
-      else if (e.key === 'ArrowRight' || e.key === 'Enter') next();
-      else if (e.key === 'ArrowLeft') back();
+      if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); onClose(); }
+      else if (e.key === 'ArrowRight' || e.key === 'Enter') {e.preventDefault();e.stopImmediatePropagation();next();}
+      else if (e.key === 'ArrowLeft') {e.preventDefault();e.stopImmediatePropagation();back();}
     }
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
+    document.addEventListener('keydown', onKey, true);
+    return () => document.removeEventListener('keydown', onKey, true);
   }); // intentionally no deps — always wants the latest next/back/onClose
 
   if (!activeSteps.length) return null;
@@ -115,7 +115,7 @@ export function HelpTour({ steps, onClose }) {
         <p style={{ margin: 0, fontSize: 12.5, color: 'var(--color-on-surface-variant)', lineHeight: 1.5 }}>{step.text}</p>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 6 }}>
           <button onClick={onClose} style={{ background: 'none', border: 'none', color: 'var(--color-outline)', fontSize: 11, cursor: 'pointer', padding: 0 }}>
-            Skip tour
+            Skip tour · Esc
           </button>
           <div style={{ display: 'flex', gap: 6 }}>
             {stepIndex > 0 && (

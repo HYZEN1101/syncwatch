@@ -141,26 +141,27 @@ in a trusted local development environment; don't expose it through a public tun
 
 ## Room controls and chat layout
 
-- Select **Whimsy bubbles** (Everyone / Mine only / Off) in the chat panel.
+- Open **Chat settings** to choose **Message color cycle** (Everyone / Mine only / Off), optional peer latency values and browser microphone filtering (applied on next voice join).
   This preference is local to your device; the room Whimsy toggle still applies
   to everyone. **Low effects** reduces animated decorations.
 - Drag the left edge of the sidebar to resize it (maximum half the window
   width). Collapse the panel using the chat button, or reopen from the player
-  controls. Fullscreen has its own floating chat button and independent width
-  and height (each capped at half the window). Drag the left/top edges.
+  controls. Use the embedded player to enter fullscreen. In Electron, supported non-YouTube embeds have a draggable floating chat bubble/window and independent width and height (each capped at half the display); drag the right/bottom edges to resize. Move the pointer to the screen edges to reveal SyncWatch controls. YouTube and browser-native iframe fullscreen remain overlay-free.
 - The signal bars measure WebSocket round-trip latency to the room server;
   they are not bandwidth measurements or guarantees of WebRTC audio quality.
-- The host can enable or disable room chat and voice, mute an individual,
+- The host can open Chat settings or Viewers / moderation to enable or disable room chat and voice, mute an individual,
   permit them to unmute themselves, transfer host privileges, or kick a peer.
   Host transfer changes the room role, not the machine running the WebSocket
   server or tunnel. Keep the original server running.
 - A kick revokes the current room session and returns that peer to the lobby;
-  it is not a permanent ban on someone who knows the room code.
+  recognized returning identities require host approval. This is not a permanent ban or authenticated account system: a new anonymous identity can still join if it knows the room code.
 - Both participants need the updated build. Names are no longer used as
-  reconnect credentials. Private session tokens preserve chat ownership
-  across refreshes and prevent a same-name peer claiming host privileges.
+  reconnect credentials. Private session tokens and separate room-scoped return credentials preserve chat ownership
+  across refreshes and voluntary leave/rejoin in the same app session and prevent a same-name peer claiming host privileges.
   Existing sessions from earlier builds should start a new room.
 
 Run `npm test` and, with the built server running, optionally
 `python tests/chat_browser.py` and `python tests/voice_browser.py` to check
 chat, moderation, and real synthetic microphone audio in Chromium.
+
+Custom themes are available from the theme menu (windowed mode). The editor shows contrast ratios and adjusts weak foreground colors. Message reactions are per-message and synchronized within retained room history. See [bulk test checklist](HANDOFF_BULK_TEST.md) before release.

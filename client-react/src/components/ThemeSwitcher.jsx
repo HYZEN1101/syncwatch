@@ -1,4 +1,5 @@
 import { useState, useRef, useEffect } from 'react';
+import { CustomThemeEditor } from './CustomThemeEditor';
 import { THEMES, getInitialTheme, applyTheme, cycleTheme } from '../theme';
 
 const CLOSE_MS = 160; // must match .theme-dropdown-anim.closing's animation-duration in index.css
@@ -15,8 +16,9 @@ const CLOSE_MS = 160; // must match .theme-dropdown-anim.closing's animation-dur
 // attached under the button either way — just a different horizontal
 // anchor, not a detached fixed position. Lobby.jsx has no video/collision
 // risk, so it keeps the simpler default (anchorSafe not passed → centered).
-export function ThemeSwitcher({ anchorSafe = false }) {
+export function ThemeSwitcher({ anchorSafe = false, onEditor = ()=>{} }) {
   const [themeId, setThemeId] = useState(() => getInitialTheme());
+  const [editing,setEditing]=useState(false);
   const [open, setOpen] = useState(false);
   // The dropdown needs to stay mounted for CLOSE_MS after `open` goes false
   // so its closing animation can actually play — React unmounting it
@@ -53,11 +55,12 @@ export function ThemeSwitcher({ anchorSafe = false }) {
       if (wrapRef.current && !wrapRef.current.contains(e.target)) requestClose();
     }
     function onKey(e) { if (e.key === 'Escape') requestClose(); }
-    document.addEventListener('mousedown', onDocClick);
-    document.addEventListener('keydown', onKey);
+    const doc=wrapRef.current?.ownerDocument||document;
+    doc.addEventListener('mousedown', onDocClick);
+    doc.addEventListener('keydown', onKey);
     return () => {
-      document.removeEventListener('mousedown', onDocClick);
-      document.removeEventListener('keydown', onKey);
+      doc.removeEventListener('mousedown', onDocClick);
+      doc.removeEventListener('keydown', onKey);
     };
   }, [open]);
 
@@ -67,6 +70,7 @@ export function ThemeSwitcher({ anchorSafe = false }) {
     applyTheme(next);
   }
   function select(id) {
+    if(id==='custom'){requestClose();setEditing(true);onEditor(true);return;}
     setThemeId(id);
     applyTheme(id);
     requestClose();
@@ -106,8 +110,9 @@ export function ThemeSwitcher({ anchorSafe = false }) {
         <span className="material-symbols-outlined" style={{ fontSize: 16 }}>chevron_right</span>
       </button>
 
+      {editing && <CustomThemeEditor previous={themeId} onClose={()=>{setEditing(false);onEditor(false);}} onSave={()=>{setThemeId('custom');setEditing(false);onEditor(false);}}/>}
       {mounted && (
-        <div className={`glass-card theme-dropdown-anim${closing ? ' closing' : ''}`} style={anchorSafe ? {
+        <div data-overlay-hit className={`glass-card theme-dropdown-anim${closing ? ' closing' : ''}`} style={anchorSafe ? {
           position: 'absolute', top: 'calc(100% + 8px)', right: 0,
           zIndex: 50, borderRadius: 12, padding: 6, minWidth: 168,
           display: 'flex', flexDirection: 'column', gap: 2, maxHeight: 280, overflowY: 'auto',

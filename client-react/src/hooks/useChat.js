@@ -18,6 +18,7 @@ export function useChat(ws, code, initialMessages = []) {
     const restore = msg => { if (Array.isArray(msg.chatHistory)) setMessages(msg.chatHistory.slice(-MAX_MESSAGES)); };
     const offCreated = ws.on('ROOM_CREATED', restore);
     const offJoinedRoom = ws.on('ROOM_JOINED', restore);
+    const offReaction=ws.on('CHAT_REACTION',msg=>setMessages(prev=>prev.map(m=>m.id===msg.messageId?{...m,reactions:msg.reactions}:m)));
     const offChat = ws.on('CHAT_MSG', (msg) => {
       setMessages(prev => {
         const next = [...prev, msg];
@@ -41,7 +42,7 @@ export function useChat(ws, code, initialMessages = []) {
         return next.length > MAX_MESSAGES ? next.slice(-MAX_MESSAGES) : next;
       });
     });
-    return () => { offChat(); offJoined(); offLeft(); offCreated(); offJoinedRoom(); };
+    return () => { offReaction(); offChat(); offJoined(); offLeft(); offCreated(); offJoinedRoom(); };
   }, [ws]);
 
   // replyTo, if given, is { fromName, text } — a short reference to
@@ -55,5 +56,6 @@ export function useChat(ws, code, initialMessages = []) {
   }, [ws, code]);
 
 
-  return { messages, sendMessage, reactions: REACTIONS };
+  const reactToMessage=useCallback((messageId,emoji)=>ws.send({type:'CHAT_REACTION',messageId,emoji}),[ws]);
+  return { messages, sendMessage, reactToMessage, reactions: REACTIONS };
 }

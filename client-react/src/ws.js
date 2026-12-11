@@ -67,7 +67,7 @@ export class SyncWatchWS {
         if (done) return;
         done = true;
         clearTimeout(timer);
-        offStatus(); offCreated(); offJoined(); offError();
+        offStatus(); offCreated(); offJoined(); offError(); offPending();
         this._roomRequest = null;
         if (error) reject(error); else resolve(reply);
       };
@@ -84,11 +84,14 @@ export class SyncWatchWS {
         }
       };
       const offStatus = this.onStatus(sendWhenOpen, false);
-      const timer = setTimeout(() => {
+      function timeout() {
         finish(new Error(sent ? 'Server did not respond. Please try again.' : 'Connection timed out. Check the tunnel address and host connection.'));
         // Retire the socket so a late success cannot change room state.
-        this.reconnect(target);
-      }, timeoutMs);
+        retire();
+      }
+      const retire = ()=>this.reconnect(target);
+      let timer=setTimeout(timeout,timeoutMs);
+      const offPending=this.on('ROOM_ADMISSION_PENDING',()=>{if(sent){clearTimeout(timer);timer=setTimeout(timeout,60000);}});
       this._roomRequest = true;
       sendWhenOpen(this.status);
     });
@@ -102,10 +105,11 @@ export class SyncWatchWS {
   // Maintain the live snapshot even between Lobby unmount and Room mount.
   _updateRoom(msg) {
     if (msg.type === 'ROOM_JOINED' || msg.type === 'ROOM_CREATED') {
-      this.roomSnapshot = { code: msg.code, peerId: msg.peerId, iceServers: msg.iceServers, role: msg.role, chatEnabled: msg.chatEnabled !== false, voiceEnabled: msg.voiceEnabled !== false, hostMuted: !!msg.hostMuted, whimsyEnabled: msg.whimsyEnabled,
+      this.roomSnapshot = { code: msg.code, peerId: msg.peerId, iceServers: msg.iceServers, role: msg.role, admissions:msg.admissions||[], chatEnabled: msg.chatEnabled !== false, voiceEnabled: msg.voiceEnabled !== false, hostMuted: !!msg.hostMuted, whimsyEnabled: msg.whimsyEnabled,
         peers: new Map((msg.peers || []).map(p => [p.id, p])) };
     } else if (this.roomSnapshot) {
       if (msg.type === 'ROOM_KICKED') { this._resetRoom(); return; }
+      if(msg.type==='ROOM_ADMISSIONS')this.roomSnapshot.admissions=msg.requests||[];
       if (msg.type === 'ROOM_SETTINGS') {
         Object.assign(this.roomSnapshot, { role: msg.role, chatEnabled: msg.chatEnabled, voiceEnabled: msg.voiceEnabled,
           hostMuted: msg.hostMuted, peers: new Map(msg.peers.map(p => [p.id, p])) });
