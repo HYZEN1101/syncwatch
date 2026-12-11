@@ -33,9 +33,15 @@ test('real WebSocket room snapshots, opt-in signaling, mute and leave', async ()
     const host = await a.wait('ROOM_CREATED');
     assert.deepEqual(host.peers, []);
     assert.ok(host.iceServers.length);
+    assert.ok(host.resumeToken);
+    a.send({type:'CHAT_MSG', text:'host message'});
+    assert.equal((await a.wait('CHAT_MSG')).self, true);
     b.send({ type: 'JOIN_ROOM', code: host.code, displayName: 'Bob' });
     const guest = await b.wait('ROOM_JOINED');
     assert.equal(guest.peers[0].id, host.peerId);
+    assert.equal(guest.chatHistory[0].self, false);
+    assert.equal(guest.chatHistory[0].memberId, undefined);
+    assert.equal(guest.peers[0].resumeToken, undefined);
     await a.wait('PEER_JOINED');
     a.send({ type: 'VOICE_STATE', voiceJoined: true });
     await b.wait('VOICE_STATE', m => m.voiceJoined);
@@ -65,10 +71,50 @@ test('real WebSocket room snapshots, opt-in signaling, mute and leave', async ()
     await c.wait('PEER_LEFT', m => m.peerId === host.peerId);
     const replacement = await connect(url);
     try {
-      replacement.send({ type: 'CREATE_ROOM', previousCode: host.code, displayName: 'Alice' });
+      replacement.send({ type: 'CREATE_ROOM', previousCode: host.code, displayName: 'Alice', resumeToken: host.resumeToken });
       const resumed = await replacement.wait('ROOM_CREATED');
       assert.equal(resumed.code, host.code);
       assert.deepEqual(resumed.peers.map(p => p.id), [third.peerId]);
+      assert.equal(resumed.chatHistory[0].self, true);
+      assert.equal(resumed.resumeToken, host.resumeToken);
+      // Non-host moderation requests have no effect.
+      c.send({type:'ROOM_MODERATE', action:'chat', enabled:false});
+      c.send({type:'PING', nonce:'barrier'});
+      await c.wait('PONG');
+      assert.equal(rooms.get(host.code).chatEnabled, true);
+      replacement.send({type:'ROOM_MODERATE', action:'chat', enabled:false});
+      await c.wait('ROOM_SETTINGS', m => !m.chatEnabled);
+      c.send({type:'CHAT_MSG', text:'blocked'});
+      c.send({type:'PING', nonce:'barrier'});
+      await c.wait('PONG');
+      assert.equal(rooms.get(host.code).chatHistory.length, 1);
+      replacement.send({type:'ROOM_MODERATE', action:'voice', enabled:false});
+      await c.wait('ROOM_SETTINGS', m => !m.voiceEnabled);
+      c.send({type:'VOICE_STATE', voiceJoined:true});
+      assert.equal((await replacement.wait('VOICE_STATE', m => m.peerId === third.peerId)).voiceJoined, false);
+      replacement.send({type:'ROOM_MODERATE', action:'voice', enabled:true});
+      await c.wait('ROOM_SETTINGS', m => m.voiceEnabled);
+      replacement.send({type:'ROOM_MODERATE', action:'mute', targetId:third.peerId, enabled:true});
+      await c.wait('ROOM_SETTINGS', m => m.hostMuted);
+      c.send({type:'VOICE_STATE', voiceJoined:true, voiceMuted:false});
+      assert.equal((await replacement.wait('VOICE_STATE', m => m.peerId === third.peerId && m.voiceJoined)).voiceMuted, true);
+      replacement.send({type:'ROOM_MODERATE', action:'transfer', targetId:third.peerId});
+      await c.wait('ROOM_SETTINGS', m => m.role === 'host');
+      await replacement.wait('ROOM_SETTINGS', m => m.role === 'watcher');
+      // Old host cannot kick the new host or reclaim ownership by nickname.
+      replacement.send({type:'ROOM_MODERATE', action:'kick', targetId:third.peerId});
+      replacement.send({type:'PING', nonce:'barrier'});
+      await replacement.wait('PONG');
+      assert.equal(rooms.get(host.code).peers.size, 2);
+      c.send({type:'ROOM_MODERATE', action:'kick', targetId:resumed.peerId});
+      await replacement.wait('ROOM_KICKED');
+      replacement.send({type:'JOIN_ROOM', code:host.code, displayName:'Alice', resumeToken:host.resumeToken});
+      assert.match((await replacement.wait('ERROR')).reason, /expired|removed/);
+      // A new member with the same nickname is a separate watcher.
+      replacement.send({type:'JOIN_ROOM', code:host.code, displayName:'Carol'});
+      const fresh = await replacement.wait('ROOM_JOINED');
+      assert.equal(fresh.role, 'watcher');
+      assert.equal(fresh.chatHistory[0].self, false);
     } finally { replacement.ws.terminate(); }
   } finally {
     for (const client of [a,b,c]) client.ws.terminate();

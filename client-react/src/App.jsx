@@ -51,6 +51,7 @@ export default function App() {
   function handleJoined() { setPage('room'); }
   function handleLeave()  {
     ws.send({ type: 'LEAVE_ROOM' });
+    window.syncwatch?.playback?.unload?.().catch(() => {});
     session.clear();
     setPage('lobby');
   }

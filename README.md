@@ -138,3 +138,29 @@ microphone test on two separate Windows/Electron machines or a TURN relay test.
 For debugging, the room-list endpoint is disabled by default because it
 exposes room codes and display names. Set `SYNCWATCH_DEBUG_ROOMS=1` only
 in a trusted local development environment; don't expose it through a public tunnel.
+
+## Room controls and chat layout
+
+- Select **Whimsy bubbles** (Everyone / Mine only / Off) in the chat panel.
+  This preference is local to your device; the room Whimsy toggle still applies
+  to everyone. **Low effects** reduces animated decorations.
+- Drag the left edge of the sidebar to resize it (maximum half the window
+  width). Collapse the panel using the chat button, or reopen from the player
+  controls. Fullscreen has its own floating chat button and independent width
+  and height (each capped at half the window). Drag the left/top edges.
+- The signal bars measure WebSocket round-trip latency to the room server;
+  they are not bandwidth measurements or guarantees of WebRTC audio quality.
+- The host can enable or disable room chat and voice, mute an individual,
+  permit them to unmute themselves, transfer host privileges, or kick a peer.
+  Host transfer changes the room role, not the machine running the WebSocket
+  server or tunnel. Keep the original server running.
+- A kick revokes the current room session and returns that peer to the lobby;
+  it is not a permanent ban on someone who knows the room code.
+- Both participants need the updated build. Names are no longer used as
+  reconnect credentials. Private session tokens preserve chat ownership
+  across refreshes and prevent a same-name peer claiming host privileges.
+  Existing sessions from earlier builds should start a new room.
+
+Run `npm test` and, with the built server running, optionally
+`python tests/chat_browser.py` and `python tests/voice_browser.py` to check
+chat, moderation, and real synthetic microphone audio in Chromium.

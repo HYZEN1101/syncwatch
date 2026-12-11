@@ -107,7 +107,7 @@ export function Lobby({ ws, onJoined }) {
   useEffect(() => {
     const offC = ws.on('ROOM_CREATED', msg => {
       session.set('sw_role','host'); session.set('sw_code',msg.code);
-      session.set('sw_id',msg.peerId); session.set('sw_name',name.trim());
+      session.set('sw_resume_token', msg.resumeToken || ''); session.set('sw_id',msg.peerId); session.set('sw_name',name.trim());
       session.set('sw_server',ws._url);
       // On a rejoin-as-host (e.g. refresh), the server replays the
       // room's current stream + recent chat — persist it the same way
@@ -121,7 +121,7 @@ export function Lobby({ ws, onJoined }) {
     });
     const offJ = ws.on('ROOM_JOINED', msg => {
       session.set('sw_role','watcher'); session.set('sw_code',msg.code);
-      session.set('sw_id',msg.peerId); session.set('sw_name',name.trim());
+      session.set('sw_resume_token', msg.resumeToken || ''); session.set('sw_id',msg.peerId); session.set('sw_name',name.trim());
       session.set('sw_server',ws._url);
       // CRITICAL: this is the ONLY place ROOM_JOINED ever genuinely fires.
       // It's a one-time event — by the time Room.jsx mounts (after we

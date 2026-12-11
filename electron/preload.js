@@ -17,6 +17,7 @@ contextBridge.exposeInMainWorld('syncwatch', {
   // Player.jsx feature-detect this object's presence to decide whether to
   // use this path or fall back to the browser/iframe path.
   playback: {
+    unload: () => ipcRenderer.invoke('playback:unload'),
     loadUrl:        (url)      => ipcRenderer.invoke('playback:load-url', url),
     command:        (action, seconds) => ipcRenderer.invoke('playback:command', { action, seconds }),
     getCurrentTime: ()         => ipcRenderer.invoke('playback:get-current-time'),

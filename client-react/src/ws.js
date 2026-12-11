@@ -48,10 +48,16 @@ export class SyncWatchWS {
   // Maintain the live snapshot even between Lobby unmount and Room mount.
   _updateRoom(msg) {
     if (msg.type === 'ROOM_JOINED' || msg.type === 'ROOM_CREATED') {
-      this.roomSnapshot = { code: msg.code, peerId: msg.peerId, iceServers: msg.iceServers,
+      this.roomSnapshot = { code: msg.code, peerId: msg.peerId, iceServers: msg.iceServers, role: msg.role, chatEnabled: msg.chatEnabled !== false, voiceEnabled: msg.voiceEnabled !== false, hostMuted: !!msg.hostMuted, whimsyEnabled: msg.whimsyEnabled,
         peers: new Map((msg.peers || []).map(p => [p.id, p])) };
     } else if (this.roomSnapshot) {
+      if (msg.type === 'ROOM_KICKED') { this._resetRoom(); return; }
+      if (msg.type === 'ROOM_SETTINGS') {
+        Object.assign(this.roomSnapshot, { role: msg.role, chatEnabled: msg.chatEnabled, voiceEnabled: msg.voiceEnabled,
+          hostMuted: msg.hostMuted, peers: new Map(msg.peers.map(p => [p.id, p])) });
+      }
       const peers = this.roomSnapshot.peers;
+      if (msg.type === 'PEER_LATENCY' && peers.has(msg.peerId)) peers.get(msg.peerId).latencyMs = msg.latencyMs;
       if (msg.type === 'PEER_JOINED') peers.set(msg.peerId, { ...msg, id: msg.peerId });
       if (msg.type === 'PEER_LEFT') peers.delete(msg.peerId);
       if (msg.type === 'VOICE_STATE' && peers.has(msg.peerId)) {

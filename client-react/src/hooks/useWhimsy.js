@@ -34,10 +34,13 @@ import { isWhimsyEnabled, persistWhimsyEnabled } from '../whimsy';
 const CONFETTI_COOLDOWN_MS = 350;
 
 export function useWhimsy(ws, code) {
-  const [enabled, setEnabled] = useState(() => isWhimsyEnabled());
+  const [enabled, setEnabled] = useState(() => ws.roomSnapshot?.whimsyEnabled ?? isWhimsyEnabled());
   const [bursts, setBursts] = useState([]); // [{ id, emoji, x }]
   const [confettiKey, setConfettiKey] = useState(0); // bump to trigger a new confetti run
   const lastConfettiAtRef = useRef(0);
+  const burstTimers = useRef(new Set());
+  const lastBurstAt = useRef(0);
+  useEffect(() => () => { burstTimers.current.forEach(clearTimeout); burstTimers.current.clear(); }, []);
 
   // Shared by every trigger path below so the cooldown is global, not
   // per-source — a host click right after a peer's own celebrate still
@@ -61,14 +64,17 @@ export function useWhimsy(ws, code) {
   }
 
   const spawnBurst = useCallback((emoji) => {
+    if (Date.now() - lastBurstAt.current < 100) return;
+    lastBurstAt.current = Date.now();
     const id = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
     // Random horizontal start position (as a % of the reaction layer's own
     // width) so a flurry of the same emoji doesn't stack in one column.
     const x = 8 + Math.random() * 78;
-    setBursts(prev => [...prev, { id, emoji, x }]);
+    setBursts(prev => [...prev, { id, emoji, x }].slice(-20));
     // Matches FloatingReactions' own rise/fade animation duration — cleans
     // up state for a burst once it's no longer visible, not before.
-    setTimeout(() => setBursts(prev => prev.filter(b => b.id !== id)), 2400);
+    const timer = setTimeout(() => { burstTimers.current.delete(timer); setBursts(prev => prev.filter(b => b.id !== id)); }, 2400);
+    burstTimers.current.add(timer);
   }, []);
 
   const sendReaction = useCallback((emoji) => {

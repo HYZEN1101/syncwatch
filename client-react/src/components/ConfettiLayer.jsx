@@ -56,7 +56,7 @@ function makeBatch(count, idStart, bounds) {
 // unbounded was the confirmed cause of the reported spam-lag). Trims the
 // OLDEST pieces first on overflow — they're the closest to finishing/fading
 // anyway, so dropping them early is the least visually noticeable cut.
-const MAX_CONCURRENT_PIECES = 480;
+const MAX_CONCURRENT_PIECES = 180;
 
 // Triggered by `confettiKey` changing (any increment, not the value itself)
 // — on join, a host "celebrate" click (which can be spammed — see above
@@ -65,6 +65,8 @@ export function ConfettiLayer({ confettiKey, bounds }) {
   const [pieces, setPieces] = useState([]);
   const idCounterRef = useRef(0);
   const prevKeyRef = useRef(confettiKey);
+  const expiryTimers = useRef(new Set());
+  useEffect(() => () => { expiryTimers.current.forEach(clearTimeout); expiryTimers.current.clear(); }, []);
 
   useEffect(() => {
     if (confettiKey === prevKeyRef.current) return;
@@ -72,7 +74,7 @@ export function ConfettiLayer({ confettiKey, bounds }) {
     if (confettiKey === 0) return; // 0 is the initial/never-triggered value
 
     const idStart = idCounterRef.current;
-    const batch = makeBatch(180, idStart, bounds);
+    const batch = makeBatch(60, idStart, bounds);
     idCounterRef.current += batch.length;
 
     // Append rather than replace — a second (or third, or tenth) rapid
@@ -93,9 +95,11 @@ export function ConfettiLayer({ confettiKey, bounds }) {
     // more time on top of the fall itself — matched here so cleanup
     // doesn't cut this batch off mid-fade. Only removes THIS batch's own
     // pieces, so it doesn't clip a still-in-progress later batch.
-    setTimeout(() => {
+    const timer = setTimeout(() => {
+      expiryTimers.current.delete(timer);
       setPieces(prev => prev.filter(p => !batchIds.has(p.id)));
     }, (longest + 0.2) * 1000);
+    expiryTimers.current.add(timer);
   }, [confettiKey, bounds]);
 
   if (!pieces.length) return null;

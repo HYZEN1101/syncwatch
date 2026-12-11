@@ -20,6 +20,7 @@ export function WhimsySprites({ onSpriteClick }) {
   useEffect(() => {
     let cancelled = false;
     let timeoutId;
+    const expiryTimers = new Set();
 
     function scheduleNext() {
       const delay = 2500 + Math.random() * 3000;
@@ -36,13 +37,14 @@ export function WhimsySprites({ onSpriteClick }) {
         setSprites(prev => [...prev, sprite]);
         // Lifespan matches the CSS animation duration below (2.8s) — removed
         // from state once it's no longer visible, not before.
-        setTimeout(() => setSprites(prev => prev.filter(s => s.id !== id)), 2800);
+        const timer = setTimeout(() => { expiryTimers.delete(timer); setSprites(prev => prev.filter(s => s.id !== id)); }, 2800);
+        expiryTimers.add(timer);
         scheduleNext();
       }, delay);
     }
     scheduleNext();
 
-    return () => { cancelled = true; clearTimeout(timeoutId); };
+    return () => { cancelled = true; clearTimeout(timeoutId); expiryTimers.forEach(clearTimeout); };
   }, []);
 
   return (

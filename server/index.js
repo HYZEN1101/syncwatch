@@ -44,19 +44,33 @@ if (process.env.TURN_URLS && process.env.TURN_USERNAME && process.env.TURN_CREDE
   if (!iceServers.at(-1).urls.length) iceServers.pop();
 }
 
-function roomPeers(code, ws) {
-  return [...rooms.get(code).peers].filter(p => p !== ws).map(p => ({
-    id: p.id, displayName: p.displayName, role: p.role,
-    voiceJoined: !!p.voiceJoined, voiceMuted: !!p.voiceMuted,
-  }));
+function peerInfo(p) {
+  return { id: p.id, displayName: p.displayName, role: p.role, voiceJoined: !!p.voiceJoined,
+    voiceMuted: !!p.voiceMuted, hostMuted: !!p.member.hostMuted, latencyMs: p.latencyMs };
 }
-
+function roomPeers(code, ws) { return [...rooms.get(code).peers].filter(p => p !== ws).map(peerInfo); }
+function snapshot(ws, type) {
+  const room = rooms.get(ws.roomCode);
+  return { type, code: ws.roomCode, peerId: ws.id, role: ws.role, resumeToken: ws.member.token,
+    peers: roomPeers(ws.roomCode, ws), iceServers, chatEnabled: room.chatEnabled, voiceEnabled: room.voiceEnabled,
+    hostMuted: ws.member.hostMuted, streamUrl: room.streamUrl,
+    chatHistory: room.chatHistory.map(({ memberId, ...m }) => ({ ...m, self: memberId === ws.member.id })),
+    lastVideoState: room.lastVideoState, whimsyEnabled: room.whimsyEnabled };
+}
+function roomState(code) {
+  const room = rooms.get(code);
+  if (!room) return;
+  for (const peer of room.peers) send(peer, { type: MSG.ROOM_SETTINGS, role: peer.role,
+    chatEnabled: room.chatEnabled, voiceEnabled: room.voiceEnabled, hostMuted: peer.member.hostMuted,
+    peers: roomPeers(code, peer) });
+}
 function leaveRoom(ws, preserveHost = false) {
   const code = ws.roomCode;
   if (!code) return;
   broadcast(code, { type: MSG.PEER_LEFT, peerId: ws.id, displayName: ws.displayName }, ws);
   rooms.leave(code, ws, preserveHost);
   ws.roomCode = null;
+  roomState(code);
 }
 
 function send(ws, obj) {
@@ -74,7 +88,13 @@ function broadcast(code, obj, except = null) {
 wss.on('connection', (ws) => {
   ws.roomCode = null;
   ws.isAlive  = true;
-  ws.on('pong', () => { ws.isAlive = true; });
+  ws.on('pong', () => {
+    ws.isAlive = true;
+    if (ws.pingAt) {
+      ws.latencyMs = Date.now() - ws.pingAt;
+      if (ws.roomCode) broadcast(ws.roomCode, { type: MSG.PEER_LATENCY, peerId: ws.id, latencyMs: ws.latencyMs });
+    }
+  });
 
   ws.on('message', (raw) => {
     let msg;
@@ -87,28 +107,9 @@ wss.on('connection', (ws) => {
   });
 });
 
-// Heartbeat — periodically pings every open connection and terminates any
-// that didn't pong since the last sweep. This exists because a connection
-// can die silently (a network blip, an ngrok tunnel restarting, a laptop
-// sleeping) without the server ever getting a proper 'close' event for
-// it — TCP doesn't always surface a broken connection promptly, or at
-// all, without something actively probing it. Without this, a dead
-// connection can sit in a room's `peers` Set indefinitely, looking
-// perfectly "open" (readyState never flips) to anything that later tries
-// to broadcast to it.
-//
-// This is the general-purpose backstop for that whole class of problem —
-// roomManager.js's rejoinAsHost/join also now explicitly evict a stale
-// same-identity connection the moment a reconnect arrives (a same-tick
-// fix, not waiting up to HEARTBEAT_MS for this sweep), which is what
-// actually resolved the reported "duplicate host peer, every message
-// doubled, one copy shows an undefined name" bug. This heartbeat instead
-// covers everything that fix doesn't: a peer who reconnects as a NEW room
-// entirely, a tab that's just closed with no clean disconnect, etc. —
-// so `room.peers` (and the empty-room grace-period timer in
-// roomManager.js's leave()) stay accurate even without a matching
-// reconnect ever happening.
-const HEARTBEAT_MS = 30000;
+// Native WebSocket ping/pong measures each participant's round trip to
+// the room server and removes silently disconnected peers.
+const HEARTBEAT_MS = 5000;
 const heartbeatInterval = setInterval(() => {
   wss.clients.forEach((ws) => {
     if (ws.isAlive === false) {
@@ -119,6 +120,7 @@ const heartbeatInterval = setInterval(() => {
       return ws.terminate();
     }
     ws.isAlive = false;
+    ws.pingAt = Date.now();
     ws.ping();
   });
 }, HEARTBEAT_MS);
@@ -128,80 +130,51 @@ wss.on('close', () => clearInterval(heartbeatInterval));
 function handle(ws, msg) {
   switch (msg.type) {
 
-    case MSG.CREATE_ROOM: {
-      if (typeof msg.displayName !== 'string' || !msg.displayName.trim()) return send(ws, { type: MSG.ERROR, reason: 'Name required.' });
-      if (ws.roomCode && ws.roomCode === msg.previousCode && ws.role === 'host') {
-        const room = rooms.get(ws.roomCode);
-        send(ws, { type: MSG.ROOM_CREATED, code: ws.roomCode, peerId: ws.id, role: 'host', peers: roomPeers(ws.roomCode, ws), iceServers,
-          streamUrl: room.streamUrl, chatHistory: room.chatHistory, lastVideoState: room.lastVideoState, whimsyEnabled: room.whimsyEnabled });
-        return;
-      }
-      if (ws.roomCode) leaveRoom(ws);
-      // RECONNECT/REFRESH PATH: if this client previously hosted a room
-      // and that room still exists (within its grace period — e.g. the
-      // tab got paused in DevTools, or the page was simply refreshed),
-      // put them back into the SAME room instead of creating a brand
-      // new one with a different code. The client tells us which code
-      // to try via msg.previousCode.
-      if (msg.previousCode) {
-        const existing = rooms.get(msg.previousCode);
-        if (existing && existing.host.displayName === msg.displayName) {
-          const result = rooms.rejoinAsHost(msg.previousCode, ws, msg.displayName);
-          if (result.ok) {
-            send(ws, {
-              type: MSG.ROOM_CREATED, code: msg.previousCode, peerId: ws.id, role: 'host', rejoined: true, peers: roomPeers(msg.previousCode, ws), iceServers,
-              streamUrl: result.streamUrl, chatHistory: result.chatHistory, lastVideoState: result.lastVideoState,
-              whimsyEnabled: result.whimsyEnabled,
-            });
-            // Tell existing watchers the host's identity changed —
-            // previously nothing broadcast this at all, so a watcher's
-            // own peer list kept showing the OLD (now-dead) host entry
-            // indefinitely, with no new one ever appearing to replace it.
-            // PEER_LEFT for the old id first, THEN PEER_JOINED for the
-            // new one — both synchronous, in this exact order, so no
-            // other client can ever see both at once even briefly.
-            if (result.staleEvictedId) {
-              broadcast(msg.previousCode, { type: MSG.PEER_LEFT, peerId: result.staleEvictedId, displayName: msg.displayName });
-            }
-            broadcast(msg.previousCode, { type: MSG.PEER_JOINED, peerId: ws.id, displayName: msg.displayName, role: 'host', voiceJoined: false, voiceMuted: false }, ws);
-            return;
-          }
-        }
-      }
-
-      // whimsyEnabled seeds the room's starting state from whoever creates
-      // it — see roomManager.js's create() and messageTypes.js's
-      // WHIMSY_SET comment. Defaults to false (via roomManager's own
-      // default param) if the client didn't send one at all.
-      const code = rooms.create(ws, msg.displayName, !!msg.whimsyEnabled);
-      send(ws, { type: MSG.ROOM_CREATED, code, peerId: ws.id, role: 'host', peers: [], iceServers, whimsyEnabled: !!msg.whimsyEnabled });
-      break;
-    }
-
+    case MSG.CREATE_ROOM:
     case MSG.JOIN_ROOM: {
       if (typeof msg.displayName !== 'string' || !msg.displayName.trim()) return send(ws, { type: MSG.ERROR, reason: 'Name required.' });
-      const code = String(msg.code || '').trim().toUpperCase().slice(0, 6);
-      if (!code) { send(ws, { type: MSG.ERROR, reason: 'Invalid room code.' }); return; }
-      if (ws.roomCode) leaveRoom(ws);
-      const result = rooms.join(code, ws, msg.displayName);
-      if (!result.ok) { send(ws, { type: MSG.ERROR, reason: result.reason }); return; }
-      send(ws, {
-        type: MSG.ROOM_JOINED, code, peerId: ws.id, role: 'watcher', peers: result.peers, iceServers,
-        // Bring a (re)joining peer up to speed automatically — this is
-        // what makes a watcher's page refresh actually recoverable: they
-        // get the current movie URL, recent chat, and last known playback
-        // position/state without the host needing to do anything.
-        streamUrl: result.streamUrl, chatHistory: result.chatHistory, lastVideoState: result.lastVideoState,
-        whimsyEnabled: result.whimsyEnabled,
-      });
-      // Same ordering guarantee as the host-rejoin path above — evict the
-      // stale entry (if any) BEFORE announcing the new one, so no other
-      // client can ever observe both at once, even for a brief window
-      // while waiting on the stale connection's own eventual close event.
-      if (result.staleEvictedId) {
-        broadcast(code, { type: MSG.PEER_LEFT, peerId: result.staleEvictedId, displayName: msg.displayName });
+      const code = String(msg.code || msg.previousCode || '').trim().toUpperCase().slice(0, 6);
+      if (ws.roomCode) {
+        if (ws.roomCode === code && (!msg.resumeToken || msg.resumeToken === ws.member.token)) {
+          send(ws, snapshot(ws, ws.role === 'host' ? MSG.ROOM_CREATED : MSG.ROOM_JOINED));
+          return;
+        }
+        leaveRoom(ws);
       }
-      broadcast(code, { type: MSG.PEER_JOINED, peerId: ws.id, displayName: msg.displayName, voiceJoined: false, voiceMuted: false }, ws);
+      if (msg.type === MSG.CREATE_ROOM && !code) {
+        rooms.create(ws, msg.displayName, !!msg.whimsyEnabled);
+        send(ws, snapshot(ws, MSG.ROOM_CREATED));
+        return;
+      }
+      const result = rooms.join(code, ws, msg.displayName, msg.resumeToken);
+      if (!result.ok) return send(ws, { type: MSG.ERROR, reason: result.reason });
+      send(ws, snapshot(ws, ws.role === 'host' ? MSG.ROOM_CREATED : MSG.ROOM_JOINED));
+      if (result.staleEvictedId) broadcast(code, { type: MSG.PEER_LEFT, peerId: result.staleEvictedId, displayName: ws.displayName }, ws);
+      broadcast(code, { type: MSG.PEER_JOINED, ...peerInfo(ws), peerId: ws.id }, ws);
+      roomState(code);
+      break;
+    }
+    case MSG.PING:
+      send(ws, { type: MSG.PONG, nonce: msg.nonce });
+      break;
+    case MSG.ROOM_MODERATE: {
+      const room = rooms.get(ws.roomCode);
+      if (!room || room.host !== ws || !room.peers.has(ws)) return;
+      const target = [...room.peers].find(p => p.id === msg.targetId && p !== ws);
+      if (msg.action === 'chat' && typeof msg.enabled === 'boolean') room.chatEnabled = msg.enabled;
+      else if (msg.action === 'voice' && typeof msg.enabled === 'boolean') {
+        room.voiceEnabled = msg.enabled;
+        if (!msg.enabled) for (const p of room.peers) { p.voiceJoined = false; p.voiceMuted = false; }
+      } else if (msg.action === 'transfer' && target) rooms.transfer(room, target);
+      else if (msg.action === 'mute' && target && typeof msg.enabled === 'boolean') {
+        target.member.hostMuted = msg.enabled;
+        if (msg.enabled) target.voiceMuted = true;
+      } else if (msg.action === 'kick' && target) {
+        send(target, { type: MSG.ROOM_KICKED, reason: 'You were removed by the host.' });
+        leaveRoom(target);
+        return;
+      } else return;
+      roomState(ws.roomCode);
       break;
     }
 
@@ -240,7 +213,7 @@ function handle(ws, msg) {
       if (!ws.roomCode || !ws.voiceJoined) return;
       const room = rooms.get(ws.roomCode);
       const signal = msg.signal;
-      if (!room?.peers.has(ws) || !signal || !['offer', 'answer', 'ice'].includes(signal.type)) return;
+      if (!room?.voiceEnabled || !room.peers.has(ws) || !signal || !['offer', 'answer', 'ice'].includes(signal.type)) return;
       if (signal.type === 'ice' ? !signal.candidate || typeof signal.candidate.candidate !== 'string' :
           signal.sdp?.type !== signal.type || typeof signal.sdp.sdp !== 'string') return;
       const target = [...room.peers].find(p => p.id === msg.targetId && p !== ws && p.voiceJoined);
@@ -254,7 +227,7 @@ function handle(ws, msg) {
     }
 
     case MSG.CHAT_MSG: {
-      if (!ws.roomCode) return;
+      if (!rooms.get(ws.roomCode)?.chatEnabled) return;
       const text = String(msg.text || '').trim();
       if (!text) return;
       // Reply reference, if the client attached one (see ChatPanel.jsx's
@@ -273,17 +246,18 @@ function handle(ws, msg) {
         text:     text.slice(0, 500),
         fromName: ws.displayName,
         fromId:   ws.id,
+        id: require('crypto').randomUUID(),
         ts:       Date.now(),
         ...(replyTo ? { replyTo } : {}),
       };
-      rooms.addChatMessage(ws.roomCode, payload); // remember it for future (re)joiners
+      rooms.addChatMessage(ws.roomCode, { ...payload, memberId: ws.member.id }); // remember it for future (re)joiners
       broadcast(ws.roomCode, payload, ws);
       send(ws, { ...payload, self: true });
       break;
     }
 
     case MSG.REACTION_BURST: {
-      if (!ws.roomCode) return;
+      if (!rooms.get(ws.roomCode)?.chatEnabled) return;
       const emoji = String(msg.emoji || '').slice(0, 8); // small cap, just a sanity bound
       if (!emoji) return;
       // No persistence (unlike chat) — a reaction burst that arrived while
@@ -318,8 +292,8 @@ function handle(ws, msg) {
 
     case MSG.VOICE_STATE: {
       if (!ws.roomCode) return;
-      ws.voiceJoined = !!msg.voiceJoined;
-      ws.voiceMuted  = ws.voiceJoined && !!msg.voiceMuted;
+      ws.voiceJoined = !!msg.voiceJoined && !!rooms.get(ws.roomCode)?.voiceEnabled;
+      ws.voiceMuted  = ws.voiceJoined && (!!msg.voiceMuted || ws.member.hostMuted);
       // Excludes the sender — unlike WHIMSY_SET, there IS a simple local
       // echo here: the sender already knows their own state instantly
       // from their own click (see useVoice.js), no round-trip needed to

@@ -21,6 +21,8 @@ export function useVoice(ws) {
       ws.send({ ...message, code: ws.roomSnapshot.code });
     const signal = (id, payload) => send({ type: 'VOICE_SIGNAL', targetId: id, signal: payload });
     const presence = () => send({ type: 'VOICE_STATE', voiceJoined: !!stream, voiceMuted: isMuted });
+    const allowed = () => !!ws.roomSnapshot && ws.roomSnapshot.voiceEnabled !== false;
+    const locked = () => !!ws.roomSnapshot?.hostMuted;
     const current = (id, entry) => !disposed && connections.get(id) === entry;
     const updateStatus = () => {
       if (!stream || disposed) return;
@@ -95,6 +97,7 @@ export function useVoice(ws) {
           e.audio.dataset.voicePeer = id;
           document.body.appendChild(e.audio);
         }
+        e.audio.muted = !!ws.roomSnapshot?.peers.get(id)?.hostMuted;
         e.audio.srcObject = streams[0] || new MediaStream([track]);
         play(id, e);
       };
@@ -125,6 +128,14 @@ export function useVoice(ws) {
     }
     function reconcile() {
       const room = ws.roomSnapshot;
+      if (room && !allowed() && stream) { leave(); return; }
+      if (stream && locked() && !isMuted) {
+        isMuted = true;
+        stream.getAudioTracks().forEach(t => { t.enabled = false; });
+        setMuted(true);
+        presence();
+      }
+      for (const [id, entry] of connections) if (entry.audio) entry.audio.muted = !!room?.peers.get(id)?.hostMuted;
       const peers = stream && room ? [...room.peers.values()].filter(p => p.voiceJoined && p.id !== room.peerId) : [];
       const wanted = new Set(peers.map(p => p.id));
       for (const id of connections.keys()) if (!wanted.has(id)) close(id);
@@ -175,7 +186,7 @@ export function useVoice(ws) {
     }
     actions.current = {
       async joinVoice() {
-        if (disposed || pending || stream) return;
+        if (disposed || pending || stream || !allowed()) return;
         if (!navigator.mediaDevices?.getUserMedia) {
           setStatus('Microphone requires HTTPS or localhost');
           return;
@@ -184,8 +195,9 @@ export function useVoice(ws) {
         setJoining(true);
         try {
           const acquired = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-          if (disposed) { acquired.getTracks().forEach(t => t.stop()); return; }
+          if (disposed || !allowed()) { acquired.getTracks().forEach(t => t.stop()); return; }
           stream = acquired;
+          if (locked()) { isMuted = true; setMuted(true); stream.getAudioTracks().forEach(t => { t.enabled = false; }); }
           stream.getAudioTracks().forEach(t => t.addEventListener('ended', () => {
             if (!disposed && stream === acquired) { leave(); setStatus('Microphone disconnected — join again'); }
           }));
@@ -203,7 +215,7 @@ export function useVoice(ws) {
         }
       },
       toggleMute() {
-        if (!stream) return;
+        if (!stream || locked()) return;
         isMuted = !isMuted;
         stream.getAudioTracks().forEach(t => { t.enabled = !isMuted; });
         setMuted(isMuted);
@@ -218,10 +230,10 @@ export function useVoice(ws) {
     document.addEventListener('click', retryPlayback);
     const unsub = [
       ws.on('VOICE_SIGNAL', receive),
-      ...['PEER_JOINED', 'PEER_LEFT', 'VOICE_STATE'].map(type => ws.on(type, reconcile)),
+      ...['PEER_JOINED', 'PEER_LEFT', 'VOICE_STATE', 'ROOM_SETTINGS'].map(type => ws.on(type, reconcile)),
       ...['ROOM_CREATED', 'ROOM_JOINED'].map(type => ws.on(type, () => {
         closeAll();
-        if (stream) presence();
+        if (stream && allowed()) presence();
         reconcile();
       })),
       ws.onStatus(state => { if (state !== 'open') { closeAll(); updateStatus(); } }, false),

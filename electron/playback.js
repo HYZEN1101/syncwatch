@@ -262,8 +262,9 @@ async function runOnFirstFrameWithVideo(webContents, script) {
 // Retries across all frames for a while — a lazily-rendered player (common
 // on aggregator sites) may not have inserted its <video> tag yet right after
 // navigation finishes. Mirrors the old bridge's waitForVideo() retry budget.
-async function waitForVideoAndRun(webContents, script, attempts = 40, interval = 250) {
+async function waitForVideoAndRun(webContents, script, attempts = 40, interval = 250, cancelled = () => false) {
   for (let i = 0; i < attempts; i++) {
+    if (cancelled() || webContents.isDestroyed()) return { found:false };
     const result = await runOnFirstFrameWithVideo(webContents, script);
     if (result) return result;
     await new Promise(resolve => setTimeout(resolve, interval));
@@ -333,149 +334,88 @@ async function setupAdBlocking(webContentsSession) {
 }
 
 
+// Keep the heavyweight native renderer absent until a stream is actually loaded.
+let adBlockSetupStarted = false;
 function createPlaybackController(win) {
-  if (initialized) {
-    throw new Error('createPlaybackController() called more than once — SyncWatch only expects one playback view per app.');
-  }
+  if (initialized) throw new Error('Playback controller already initialized');
   initialized = true;
-
-  const view = new WebContentsView({
-    webPreferences: {
-      contextIsolation: true,
-      nodeIntegration: false,
-      // Lets the listener-installation script (and its reportEvent bridge)
-      // run in nested iframes too, not just the top document — needed for
-      // the aggregator/CDN-player case where the actual <video> lives in a
-      // child frame the outer page doesn't control.
-      nodeIntegrationInSubFrames: true,
-      preload: path.join(__dirname, 'playback-preload.js'),
-      // Dedicated session, isolated from the main window's default one —
-      // means the ad-blocking rules set up below apply ONLY to whatever
-      // third-party streaming site is loaded here, never to the app's own
-      // UI/asset requests. 'persist:' keeps things like site login state
-      // across restarts, same as a normal browser tab would.
-      partition: 'persist:playback',
-    },
-  });
-  // Third-party movie pages must not acquire a camera/microphone.
-  view.webContents.session.setPermissionRequestHandler((_contents, permission, callback) => {
-    callback(!['media', 'display-capture'].includes(permission));
-  });
-  view.webContents.session.setPermissionCheckHandler((_contents, permission) => permission !== 'media');
-  win.contentView.addChildView(view);
-  // Starts collapsed — Player.jsx's ResizeObserver reports the real bounds
-  // once the placeholder element it tracks actually mounts and has a size.
-  view.setBounds({ x: 0, y: 0, width: 0, height: 0 });
-
-  // Ad/popup blocking — see setupAdBlocking's own comment above for the
-  // full rationale. The popup blocker is synchronous and active
-  // immediately; the filter-list engine loads asynchronously (fetching or
-  // reading its cache) and simply activates a moment later once ready —
-  // no need to delay anything else on it.
-  view.webContents.setWindowOpenHandler(({ url }) => {
-    console.log('[ad-block] blocked a new window/tab attempt ->', url);
-    return { action: 'deny' };
-  });
-  setupAdBlocking(view.webContents.session).catch((e) => {
-    console.warn('[ad-block] unexpected setup error, continuing without it:', e.message);
-  });
-
-  // Phase 3: forward every reported video event straight through to the
-  // renderer. No buffering/coalescing here — buildEventListenerScript
-  // already throttles the high-frequency timeupdate case client-side, so
-  // whatever arrives here is meant to be sent as-is.
-  view.webContents.on('ipc-message', (_event, channel, payload) => {
-    if (channel !== 'playback:internal-video-event') return;
-    win.webContents.send('playback:video-event', payload);
-  });
-
-  // Installs the persistent listener script once a page (or a nested frame
-  // within it) finishes loading. Reuses the same retry-budget helper as
-  // commands do, since a lazily-rendered player may not have its <video> tag
-  // in the DOM yet right when the navigation event fires.
-  //
-  // Phase 4: if the full retry budget (~10s) is exhausted with no video
-  // ever found, that's a real, distinct failure mode worth surfacing —
-  // "the page loaded fine but there's nothing to play" is a different
-  // problem (and likely a different fix) than "the page didn't load at
-  // all" (handled separately, by playback:load-url's own try/catch below).
-  // Reuses the existing 'playback:video-event' channel with a synthetic
-  // type rather than adding a whole separate channel for one message.
-  function installEventListeners() {
-    waitForVideoAndRun(view.webContents, buildEventListenerScript())
-      .then((result) => {
-        if (!result || !result.found) {
-          win.webContents.send('playback:video-event', { type: 'no-video-found', timestamp: Date.now() });
-        }
-      })
-      .catch(() => {
-        // Best-effort — a failed install here just means sync stays on
-        // whatever state it last had; it doesn't block commands from working.
-      });
+  let view = null;
+  let bounds = { x:0, y:0, width:0, height:0 };
+  let generation = 0;
+  let installPending = null;
+  function release() {
+    generation++;
+    const old = view;
+    view = null;
+    if (!old) return;
+    try { win.contentView.removeChildView(old); } catch {}
+    if (!old.webContents.isDestroyed()) old.webContents.close();
   }
-  view.webContents.on('did-finish-load', installEventListeners);
-  view.webContents.on('did-frame-finish-load', (_event, isMainFrame) => {
-    if (isMainFrame) return; // already covered by did-finish-load above
-    installEventListeners();
-  });
-
-  ipcMain.handle('playback:load-url', async (_event, url) => {
-    if (typeof url !== 'string' || !url) return { ok: false, error: 'invalid url' };
-    try {
-      await view.webContents.loadURL(url);
-      return { ok: true };
-    } catch (e) {
-      // Don't swallow this — Phase 4 owns turning this into a real "site
-      // failed to load" UI state, but the signal needs to exist now.
-      return { ok: false, error: e.message };
-    }
-  });
-
-  ipcMain.handle('playback:command', async (_event, { action, seconds } = {}) => {
-    if (!action) return { found: false };
-    const script = buildControlScript(action, seconds);
-    return waitForVideoAndRun(view.webContents, script);
-  });
-
-  ipcMain.handle('playback:get-current-time', async () => {
-    const script = buildControlScript('__read__', 0);
-    // Single attempt, no retry budget — this is a poll, not a command that
-    // must land; Phase 3 replaces this whole path with real pushed events.
-    return runOnFirstFrameWithVideo(view.webContents, script) ?? { found: false };
-  });
-
-  ipcMain.handle('playback:debug-pause-test', async () => {
-    return waitForVideoAndRun(view.webContents, buildDebugPauseTestScript(), 10, 250);
-  });
-
-  ipcMain.handle('playback:set-bounds', (_event, rect) => {
-    if (!rect) return false;
-    view.setBounds({
-      x: Math.round(rect.x || 0),
-      y: Math.round(rect.y || 0),
-      width: Math.max(0, Math.round(rect.width || 0)),
-      height: Math.max(0, Math.round(rect.height || 0)),
+  function ensureView() {
+    if (view) return view;
+    const created = new WebContentsView({
+      webPreferences: { contextIsolation:true, nodeIntegration:false,
+        nodeIntegrationInSubFrames:true, preload:path.join(__dirname,'playback-preload.js'),
+        partition:'persist:playback' },
     });
+    view = created;
+    const contents = created.webContents;
+    contents.session.setPermissionRequestHandler((_contents, permission, callback) =>
+      callback(!['media','display-capture'].includes(permission)));
+    contents.session.setPermissionCheckHandler((_contents, permission) => permission !== 'media');
+    contents.setWindowOpenHandler(() => ({ action:'deny' }));
+    if (!adBlockSetupStarted) {
+      adBlockSetupStarted = true;
+      setupAdBlocking(contents.session).catch(e => console.warn('[ad-block]', e.message));
+    }
+    win.contentView.addChildView(created);
+    created.setBounds(bounds);
+    contents.on('ipc-message', (_event, channel, payload) => {
+      if (view === created && channel === 'playback:internal-video-event' && !win.isDestroyed())
+        win.webContents.send('playback:video-event', payload);
+    });
+    function install() {
+      if (view !== created || installPending === generation) return;
+      const current = generation;
+      installPending = current;
+      const cancelled = () => view !== created || current !== generation;
+      waitForVideoAndRun(contents, buildEventListenerScript(), 40, 250, cancelled)
+        .then(result => {
+          if (!cancelled() && !result?.found && !win.isDestroyed())
+            win.webContents.send('playback:video-event', { type:'no-video-found', timestamp:Date.now() });
+        }).catch(() => {}).finally(() => { if (installPending === current) installPending = null; });
+    }
+    contents.on('did-finish-load', install);
+    contents.on('did-frame-finish-load', (_event, main) => { if (!main) install(); });
+    return created;
+  }
+  const handlers = [];
+  function handle(channel, fn) {
+    handlers.push(channel);
+    ipcMain.handle(channel, (event, ...args) => event.sender === win.webContents ? fn(...args) : {ok:false});
+  }
+  handle('playback:unload', () => { release(); return true; });
+  handle('playback:load-url', async url => {
+    if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) return {ok:false,error:'invalid url'};
+    generation++;
+    try { await ensureView().webContents.loadURL(url); return {ok:true}; }
+    catch(e) { return {ok:false,error:e.message}; }
+  });
+  handle('playback:command', async ({action,seconds} = {}) => {
+    if (!view || !action) return {found:false};
+    const current = generation;
+    return waitForVideoAndRun(view.webContents, buildControlScript(action,seconds), 40, 250, () => current !== generation);
+  });
+  handle('playback:get-current-time', async () => view ? (await runOnFirstFrameWithVideo(view.webContents, buildControlScript('__read__',0))) ?? {found:false} : {found:false});
+  handle('playback:debug-pause-test', async () => view ? waitForVideoAndRun(view.webContents,buildDebugPauseTestScript(),10,250) : {found:false});
+  handle('playback:set-bounds', rect => {
+    if (!rect) return false;
+    bounds = { x:Math.round(rect.x || 0), y:Math.round(rect.y || 0), width:Math.max(0,Math.round(rect.width || 0)), height:Math.max(0,Math.round(rect.height || 0)) };
+    view?.setBounds(bounds);
     return true;
   });
-
-  // Phase 3: real event forwarding is wired above (ipc-message listener +
-  // installEventListeners). This handler is left in place as a cheap
-  // on-demand poll for anything that wants a one-off "what's the actual
-  // state right now" read without waiting for the next pushed event —
-  // useSync.js's ongoing sync no longer depends on it, but it's harmless
-  // and potentially useful for future reconnect-recovery logic.
-
-  return {
-    view,
-    // Opens DevTools for the ACTUAL video view — separate from the main
-    // window's own DevTools, since WebContentsView is a fully independent
-    // webContents. Needed for diagnosing site-specific playback behavior
-    // (e.g. a site auto-resuming after a programmatic pause) — inspecting
-    // the main window's console won't see this view's <video> element at
-    // all. Opens detached so it doesn't fight for space with the app.
-    openDevTools: () => view.webContents.openDevTools({ mode: 'detach' }),
-  };
+  win.on('closed', () => { release(); handlers.forEach(channel => ipcMain.removeHandler(channel)); initialized = false; });
+  return { get view() { return view; }, openDevTools: () => view?.webContents.openDevTools({mode:'detach'}) };
 }
 
 module.exports = { createPlaybackController };

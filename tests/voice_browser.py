@@ -75,7 +75,22 @@ with sync_playwright() as p:
     connected(a, b)
     assert a.evaluate("micRequests") == 1
 
+    # Moderator mute is enforced without remotely turning the mic back on.
+    a.get_by_role("button", name="Mute", exact=True).click()
+    b.wait_for_function("pcs.find(pc => pc.connectionState === 'connected').getSenders()[0].track.enabled === false")
+    a.wait_for_function("document.querySelector('audio[data-voice-peer]').muted")
+    a.get_by_role("button", name="Allow unmute").click()
+    b.get_by_title("Unmute", exact=True).click()
+    assert b.evaluate("pcs.find(pc => pc.connectionState === 'connected').getSenders()[0].track.enabled")
+    a.get_by_text("Disable voice", exact=True).click()
+    for page in (a, b):
+        page.wait_for_function("!document.querySelector('audio[data-voice-peer]') && pcs.every(pc => pc.connectionState === 'closed')")
+        assert page.get_by_title("Join voice chat").is_disabled()
+    a.get_by_text("Enable voice", exact=True).click()
+    a.get_by_title("Join voice chat").click()
+    b.get_by_title("Join voice chat").click()
+    connected(a, b)
     b.locator("#tour-leave-btn").click()
     a.wait_for_function("!document.querySelector('audio[data-voice-peer]')")
-    print("PASS: two-way audio RTP, explicit opt-in, mute, voice rejoin, host reconnect, room leave")
+    print("PASS: two-way audio RTP, explicit opt-in, mute, voice rejoin, host reconnect, moderator mute, room voice lock, room leave")
     browser.close()

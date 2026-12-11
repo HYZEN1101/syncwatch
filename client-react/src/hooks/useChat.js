@@ -15,6 +15,9 @@ export function useChat(ws, code, initialMessages = []) {
   const systemIdRef = useRef(0);
 
   useEffect(() => {
+    const restore = msg => { if (Array.isArray(msg.chatHistory)) setMessages(msg.chatHistory.slice(-MAX_MESSAGES)); };
+    const offCreated = ws.on('ROOM_CREATED', restore);
+    const offJoinedRoom = ws.on('ROOM_JOINED', restore);
     const offChat = ws.on('CHAT_MSG', (msg) => {
       setMessages(prev => {
         const next = [...prev, msg];
@@ -38,7 +41,7 @@ export function useChat(ws, code, initialMessages = []) {
         return next.length > MAX_MESSAGES ? next.slice(-MAX_MESSAGES) : next;
       });
     });
-    return () => { offChat(); offJoined(); offLeft(); };
+    return () => { offChat(); offJoined(); offLeft(); offCreated(); offJoinedRoom(); };
   }, [ws]);
 
   // replyTo, if given, is { fromName, text } — a short reference to
@@ -51,14 +54,6 @@ export function useChat(ws, code, initialMessages = []) {
     ws.send({ type: 'CHAT_MSG', text, code, ...(replyTo ? { replyTo } : {}) });
   }, [ws, code]);
 
-  // Exposed so Room.jsx can hydrate chat history that arrives slightly
-  // after mount — specifically the host-rejoin case (refresh), where the
-  // ROOM_CREATED listener (which DOES fire correctly, since Room.jsx is
-  // already mounted and listening for genuine reconnects) carries the
-  // server's chat replay a tick after this hook's initial render.
-  const restoreMessages = useCallback((history) => {
-    if (history && history.length > 0) setMessages(history);
-  }, []);
 
-  return { messages, sendMessage, reactions: REACTIONS, restoreMessages };
+  return { messages, sendMessage, reactions: REACTIONS };
 }

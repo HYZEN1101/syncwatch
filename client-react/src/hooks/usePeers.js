@@ -23,6 +23,8 @@ export function usePeers(ws, code, myId, initialPeers = []) {
     };
     const offJoined = ws.on('ROOM_JOINED', joined);
     const offCreated = ws.on('ROOM_CREATED', joined);
+    const offSettings = ws.on('ROOM_SETTINGS', joined);
+    const offLatency = ws.on('PEER_LATENCY', msg => setPeers(prev => prev.map(p => p.id === msg.peerId ? {...p, latencyMs: msg.latencyMs} : p)));
     const offPeerJoined = ws.on('PEER_JOINED', (msg) => {
       setPeers(prev => {
         // Guards against ever showing two rows for the same person. This
@@ -41,7 +43,7 @@ export function usePeers(ws, code, myId, initialPeers = []) {
           // explicit role, so this can't just be hardcoded anymore.
           role: msg.role || 'watcher',
           hasControl: false,
-          voiceJoined: !!msg.voiceJoined, voiceMuted: !!msg.voiceMuted,
+          voiceJoined: !!msg.voiceJoined, voiceMuted: !!msg.voiceMuted, hostMuted: !!msg.hostMuted, latencyMs: msg.latencyMs,
         }];
       });
     });
@@ -62,7 +64,7 @@ export function usePeers(ws, code, myId, initialPeers = []) {
       setPeers(prev => prev.map(p => p.id === msg.peerId ? { ...p, voiceJoined: !!msg.voiceJoined, voiceMuted: !!msg.voiceMuted } : p));
     });
 
-    return () => { offJoined(); offCreated(); offPeerJoined(); offPeerLeft(); offGrant(); offRevoke(); offVoiceState(); };
+    return () => { offJoined(); offCreated(); offSettings(); offLatency(); offPeerJoined(); offPeerLeft(); offGrant(); offRevoke(); offVoiceState(); };
   }, [ws]);
 
   const grantControl = useCallback((targetId) => {

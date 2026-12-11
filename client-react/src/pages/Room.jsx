@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { session } from '../session';
+import { ConnectionQuality, useConnectionQuality } from '../components/ConnectionQuality';
 import { ChatPanel } from '../components/ChatPanel';
 import { VoiceBar  } from '../components/VoiceBar';
 import { PeerList  } from '../components/PeerList';
@@ -52,7 +53,8 @@ function FloralDeco() {
 }
 
 export function Room({ ws, onLeave }) {
-  const role   = session.get('sw_role');
+  const [role, setRole] = useState(() => ws.roomSnapshot?.role || session.get('sw_role'));
+  const [roomSettings, setRoomSettings] = useState(() => ({chatEnabled: ws.roomSnapshot?.chatEnabled !== false, voiceEnabled: ws.roomSnapshot?.voiceEnabled !== false, hostMuted: !!ws.roomSnapshot?.hostMuted}));
   const myId   = session.get('sw_id');
   const myName = session.get('sw_name');
 
@@ -109,11 +111,43 @@ export function Room({ ws, onLeave }) {
   // Custom fullscreen (CSS-driven, not the native Fullscreen API — see the
   // comment at the fullscreen toggle button below for why).
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [sideOpen, setSideOpen] = useState(true);
+  const [floatingOpen, setFloatingOpen] = useState(false);
+  const [sideWidth, setSideWidth] = useState(() => Number(localStorage.getItem('sw_chat_width')) || 320);
+  const [floatWidth, setFloatWidth] = useState(() => Number(localStorage.getItem('sw_float_chat_width')) || 360);
+  const [floatHeight, setFloatHeight] = useState(() => Number(localStorage.getItem('sw_float_chat_height')) || 440);
+  const [rainbowMode, setRainbowMode] = useState(() => localStorage.getItem('sw_chat_rainbow') || 'all');
+  const [liteEffects, setLiteEffects] = useState(() => localStorage.getItem('sw_lite_effects') === '1');
+  const [resizing, setResizing] = useState(false);
+  const quality = useConnectionQuality(ws);
+  const panelOpen = isFullscreen ? floatingOpen : sideOpen;
+  const panelWidth = isFullscreen ? floatWidth : sideWidth;
+  const moderate = (action, enabled, targetId) => ws.send({type:'ROOM_MODERATE', action, enabled, targetId});
+  const toggleChat = () => isFullscreen ? setFloatingOpen(v => !v) : setSideOpen(v => !v);
+  function resizePanel(e, vertical = false) {
+    const handle = e.currentTarget;
+    handle.setPointerCapture(e.pointerId);
+    const start = vertical ? e.clientY : e.clientX;
+    const initial = vertical ? sidebarRef.current.getBoundingClientRect().height : sidebarRef.current.getBoundingClientRect().width;
+    const set = vertical ? setFloatHeight : isFullscreen ? setFloatWidth : setSideWidth;
+    const key = vertical ? 'sw_float_chat_height' : isFullscreen ? 'sw_float_chat_width' : 'sw_chat_width';
+    setResizing(true);
+    let value = initial;
+    handle.onpointermove = ev => {
+      const limit = (vertical ? window.innerHeight : window.innerWidth) / 2;
+      value = Math.min(limit, Math.max(Math.min(vertical ? 220 : 240, limit), initial + start - (vertical ? ev.clientY : ev.clientX)));
+      set(value);
+    };
+    const finish = () => {
+      handle.onpointermove = handle.onpointerup = handle.onpointercancel = handle.onlostpointercapture = null;
+      localStorage.setItem(key, String(value)); setResizing(false);
+    };
+    handle.onpointerup = handle.onpointercancel = handle.onlostpointercapture = finish;
+  }
   // Populated only on a HOST rejoin (refresh/reconnect) via the
   // ROOM_CREATED listener above — applied once useSync/useChat exist,
   // in the effect further down.
   const [rejoinStreamUrl,    setRejoinStreamUrl]    = useState(null);
-  const [rejoinChatHistory,  setRejoinChatHistory]  = useState(null);
   const [rejoinVideoState,   setRejoinVideoState]   = useState(null);
   const streamUrlRef   = useRef(null);
   const hasJoinedRef   = useRef(false); // ← prevents double-join
@@ -138,8 +172,7 @@ export function Room({ ws, onLeave }) {
   const alreadyConfirmed = ws._joinedOnThisConnection === true;
 
   const doJoin = useCallback(() => {
-    if (role === 'host') ws.send({ type: 'CREATE_ROOM', displayName: myName, previousCode: codeRef.current });
-    else                 ws.send({ type: 'JOIN_ROOM', code: codeRef.current, displayName: myName });
+    ws.send({ type: 'JOIN_ROOM', code: codeRef.current, displayName: myName, resumeToken: session.get('sw_resume_token') });
   }, [ws, role, myName]);
 
   // Track the server's response so the displayed code is always accurate,
@@ -151,6 +184,9 @@ export function Room({ ws, onLeave }) {
         setCodeChanged(true);
         setTimeout(() => setCodeChanged(false), 8000);
       }
+      setRole(msg.role); session.set('sw_role', msg.role);
+      session.set('sw_resume_token', msg.resumeToken || '');
+      setRoomSettings({chatEnabled: msg.chatEnabled !== false, voiceEnabled: msg.voiceEnabled !== false, hostMuted: !!msg.hostMuted});
       setCode(msg.code);
       setInitialPeers(msg.peers || []);
       session.set('sw_code', msg.code);
@@ -161,11 +197,13 @@ export function Room({ ws, onLeave }) {
       // when this is a genuine rejoin, but applying it unconditionally
       // is harmless — a brand-new room simply has null/[] for both).
       if (msg.streamUrl)    setRejoinStreamUrl(msg.streamUrl);
-      if (msg.chatHistory)  setRejoinChatHistory(msg.chatHistory);
       if (msg.lastVideoState) setRejoinVideoState(msg.lastVideoState);
       setJoinError('');
     });
     const offJoined = ws.on('ROOM_JOINED', msg => {
+      setRole(msg.role); session.set('sw_role', msg.role);
+      session.set('sw_resume_token', msg.resumeToken || '');
+      setRoomSettings({chatEnabled: msg.chatEnabled !== false, voiceEnabled: msg.voiceEnabled !== false, hostMuted: !!msg.hostMuted});
       setCode(msg.code);
       setInitialPeers(msg.peers || []);
       session.set('sw_code', msg.code);
@@ -181,7 +219,6 @@ export function Room({ ws, onLeave }) {
       // Lobby.jsx never runs again to refresh those session values, so
       // we must apply the server's fresh reply directly here instead.
       if (msg.streamUrl)   setRejoinStreamUrl(msg.streamUrl);
-      if (msg.chatHistory) setRejoinChatHistory(msg.chatHistory);
       if (msg.lastVideoState) setRejoinVideoState(msg.lastVideoState);
       setJoinError('');
     });
@@ -190,10 +227,15 @@ export function Room({ ws, onLeave }) {
       // room genuinely no longer exists (host hasn't reconnected yet, or
       // restarted with a different code). Surface this clearly instead
       // of leaving a blank/confusing room screen.
-      if (role !== 'host') setJoinError(msg.reason || 'Room no longer available.');
+      setJoinError(msg.reason || 'Room no longer available.');
     });
-    return () => { offCreated(); offJoined(); offError(); };
-  }, [ws, role]);
+    const offSettings = ws.on('ROOM_SETTINGS', msg => {
+      setRole(msg.role); session.set('sw_role', msg.role);
+      setRoomSettings({chatEnabled: msg.chatEnabled, voiceEnabled: msg.voiceEnabled, hostMuted: msg.hostMuted});
+    });
+    const offKicked = ws.on('ROOM_KICKED', msg => { onLeave(); setTimeout(() => window.alert(msg.reason), 0); });
+    return () => { offCreated(); offJoined(); offError(); offSettings(); offKicked(); };
+  }, [ws, role, onLeave]);
 
   useEffect(() => {
     if (alreadyConfirmed) {
@@ -387,9 +429,6 @@ export function Room({ ws, onLeave }) {
     }
   }, [rejoinStreamUrl]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  useEffect(() => {
-    if (rejoinChatHistory) chat.restoreMessages(rejoinChatHistory);
-  }, [rejoinChatHistory]);
 
   // ── URL normalization ──────────────────────────────────────────────────
   //
@@ -452,19 +491,14 @@ export function Room({ ws, onLeave }) {
     setTimeout(() => checkBridge(), 1500);
   }
 
-  // Focus reclaim — stop iframe eating keyboard shortcuts
-  useEffect(() => {
-    function onBlur() { setTimeout(() => { window.focus(); document.body.focus(); }, 50); }
-    window.addEventListener('blur', onBlur);
-    return () => window.removeEventListener('blur', onBlur);
-  }, []);
+
 
   // Escape exits custom fullscreen — only registered while actually in it,
   // so it doesn't interfere with anything else Escape might be expected to
   // do elsewhere in the room.
   useEffect(() => {
     if (!isFullscreen) return;
-    function onKey(e) { if (e.key === 'Escape') setIsFullscreen(false); }
+    function onKey(e) { if (e.key === 'Escape' && !['INPUT','TEXTAREA'].includes(e.target.tagName)) setIsFullscreen(false); }
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
   }, [isFullscreen]);
@@ -508,7 +542,7 @@ export function Room({ ws, onLeave }) {
       {/* Subtle ambient background */}
       <div className="floral-bg" style={{ opacity:0.4 }} />
       <FloralDeco />
-      <ConfettiLayer confettiKey={whimsy.confettiKey} bounds={confettiBounds} />
+      {!liteEffects && <ConfettiLayer confettiKey={whimsy.confettiKey} bounds={confettiBounds} />}
       {/* Whimsy Mode's ambient polka-dot layer — spans the whole window
           (this root div is already position:relative), not just the
           sidebar. This also solves "don't show over the video" for free:
@@ -516,7 +550,7 @@ export function Room({ ws, onLeave }) {
           DOM content regardless of z-index, so a full-window layer like
           this is automatically invisible wherever the video currently
           sits, without needing to compute/exclude its rectangle manually. */}
-      {whimsy.enabled && <AmbientParticles />}
+      {whimsy.enabled && !liteEffects && !isFullscreen && <AmbientParticles count={14} />}
 
       {/* ── Header ─────────────────────────────────────────────────────────── */}
       <header className="app-header" style={{
@@ -563,6 +597,7 @@ export function Room({ ws, onLeave }) {
               to carve a gap out of it. Browser build is unaffected by this
               issue (no native view involved) and keeps the original
               on-video placement, so this is deliberately Electron-only. */}
+          <ConnectionQuality {...quality} />
           {sync.isElectron && (
             <div id="tour-conn-status" style={{ fontSize:11, fontWeight:500, padding:'4px 10px', borderRadius:9999, background:'rgba(0,0,0,0.06)', color:'var(--color-on-surface-variant, #555)', display:'flex', alignItems:'center', gap:6 }}>
               {sync.status}
@@ -709,7 +744,7 @@ export function Room({ ws, onLeave }) {
         {/* Player column */}
         <div style={
           isFullscreen
-            ? { position:'fixed', inset:0, zIndex:1000, display:'flex', flexDirection:'column', background:'var(--color-background)' }
+            ? { position:'fixed', inset:0, zIndex:1000, display:'flex', flexDirection:'column', background:'var(--color-background)', paddingRight: sync.isElectron && floatingOpen ? 'calc(min(' + floatWidth + 'px, 50vw) + 24px)' : 0 }
             : { flex:1, display:'flex', flexDirection:'column', minWidth:0 }
         }>
 
@@ -749,7 +784,7 @@ export function Room({ ws, onLeave }) {
           </div>
 
           {/* Controls */}
-          <div style={{ display:'flex', alignItems:'center', justifyContent:'space-between', padding:'9px 14px', flexShrink:0, background:'var(--color-surface-container-lowest)', borderTop:'1px solid rgba(222,191,194,0.2)', gap:8 }}>
+          <div className={`player-controls ${isFullscreen ? "fullscreen-controls" : ""}`} style={{ display:'flex', alignItems:'center', justifyContent:'space-between', padding:'9px 14px', flexShrink:0, background:'var(--color-surface-container-lowest)', borderTop:'1px solid rgba(222,191,194,0.2)', gap:8 }}>
             <div id="tour-play-pause" style={{ display:'flex', gap:2 }}>
               <button onClick={sync.isPlaying ? sync.sendPause : sync.sendPlay} title={sync.isPlaying ? 'Pause (Space)' : 'Play (Space)'}
                 className={whimsy.enabled ? 'whimsy-rainbow' : ''}
@@ -772,7 +807,7 @@ export function Room({ ws, onLeave }) {
               ))}
             </div>
             <div style={{ display:'flex', alignItems:'center', gap:8 }}>
-              <span style={{ fontSize:10, color:'var(--color-outline)', opacity:0.7 }}>Space · ←→ · Shift+←→</span>
+              <span className="player-shortcuts" style={{ fontSize:10, color:'var(--color-outline)', opacity:0.7 }}>Space · ←→ · Shift+←→</span>
               <span
                 title={'Space — Play / Pause\n← / →  — Seek 10 seconds\nShift + ← / →  — Seek 30 seconds'}
                 style={{ display:'flex', cursor:'help', color:'var(--color-on-surface-variant)', opacity:0.75 }}
@@ -792,6 +827,7 @@ export function Room({ ws, onLeave }) {
                   (see the player column's style above), which Player.jsx's
                   existing bounds-tracking loop picks up and reports to the
                   native view automatically — no separate fix needed there. */}
+              <button className={`chat-bubble-toggle ${isFullscreen ? "floating-chat-icon" : ""}`} title={panelOpen ? 'Collapse chat' : 'Open chat'} aria-expanded={panelOpen} onClick={toggleChat}><span className="material-symbols-outlined">{panelOpen ? 'chat_bubble' : 'chat'}</span></button>
               <button id="tour-fullscreen-btn" title={isFullscreen ? 'Exit fullscreen (Esc)' : 'Fullscreen'} onClick={() => setIsFullscreen(f => !f)}
                 className={whimsy.enabled ? 'whimsy-rainbow' : ''}
                 style={{ background:'none', border:'none', cursor:'pointer', color:'var(--color-on-surface-variant)', display:'flex', padding:4, borderRadius:6, transition:'all 0.15s' }}
@@ -803,12 +839,28 @@ export function Room({ ws, onLeave }) {
         </div>
 
         {/* Sidebar */}
-        <aside ref={sidebarRef} style={{ width:272, flexShrink:0, display:'flex', flexDirection:'column', overflow:'hidden', background:'var(--color-surface-container-low)', borderLeft:'1px solid rgba(222,191,194,0.25)', position:'relative' }}>
-          {whimsy.enabled && <WhimsySprites />}
-          {whimsy.enabled && <FloatingReactions bursts={whimsy.bursts} />}
-          <PeerList ws={ws} code={code} role={role} myId={myId} initialPeers={initialPeers} myVoiceJoined={voice.micActive} myVoiceMuted={voice.muted} />
-          <VoiceBar {...voice} />
-          <ChatPanel messages={chat.messages} sendMessage={chat.sendMessage} onReact={whimsy.sendReaction} whimsyEnabled={whimsy.enabled} />
+        <aside ref={sidebarRef} className={`room-chat-side ${isFullscreen ? 'floating' : ''} ${panelOpen ? '' : 'closed'} ${resizing ? 'resizing' : ''}`}
+          aria-hidden={!panelOpen} style={{width: `min(${panelWidth}px, 50vw)`, ...(isFullscreen ? {height: `min(${floatHeight}px, 50vh)`} : {})}}>
+          <div className="chat-resize" onPointerDown={e => resizePanel(e)} title="Drag to resize chat" />
+          {isFullscreen && <div className="chat-resize-vertical" onPointerDown={e => resizePanel(e,true)} title="Drag to resize chat height" />}
+          <div className="chat-panel-header"><strong>Room chat</strong><ConnectionQuality {...quality} compact />
+            <button onClick={toggleChat} title="Collapse chat">✕</button>
+          </div>
+          <div className="chat-panel-settings chat-extra">
+            <label>Whimsy bubbles <select aria-label="Whimsy bubbles" value={rainbowMode} onChange={e => {setRainbowMode(e.target.value);localStorage.setItem('sw_chat_rainbow', e.target.value);}}>
+              <option value="all">Everyone</option><option value="self">Mine only</option><option value="off">Off</option>
+            </select></label>
+            <label><input type="checkbox" checked={liteEffects} onChange={e => {setLiteEffects(e.target.checked);localStorage.setItem('sw_lite_effects', e.target.checked?'1':'0');}} /> Low effects</label>
+          </div>
+          {isHost && <div className="chat-panel-settings chat-extra">
+            <button className="room-control-button" onClick={() => moderate('chat', !roomSettings.chatEnabled)}>{roomSettings.chatEnabled ? 'Disable chat' : 'Enable chat'}</button>
+            <button className="room-control-button" onClick={() => moderate('voice', !roomSettings.voiceEnabled)}>{roomSettings.voiceEnabled ? 'Disable voice' : 'Enable voice'}</button>
+          </div>}
+          {panelOpen && whimsy.enabled && !liteEffects && <WhimsySprites />}
+          {panelOpen && whimsy.enabled && !liteEffects && <FloatingReactions bursts={whimsy.bursts} />}
+          <PeerList ws={ws} code={code} role={role} myId={myId} initialPeers={initialPeers} myVoiceJoined={voice.micActive} myVoiceMuted={voice.muted} moderate={moderate} {...quality} />
+          <div className="chat-extra"><VoiceBar {...voice} {...roomSettings} /></div>
+          <ChatPanel messages={chat.messages} sendMessage={chat.sendMessage} onReact={whimsy.sendReaction} whimsyEnabled={whimsy.enabled} rainbowMode={rainbowMode} chatEnabled={roomSettings.chatEnabled} visible={panelOpen} liteEffects={liteEffects} />
         </aside>
       </div>
 

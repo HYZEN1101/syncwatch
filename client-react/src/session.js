@@ -21,7 +21,7 @@ export const session = {
   set(key, value) { sessionStorage.setItem(key, value); },
   remove(key)     { sessionStorage.removeItem(key); },
   clear() {
-    ['sw_role','sw_code','sw_id','sw_name','sw_server','sw_initial_peers','sw_initial_stream_url','sw_initial_chat','sw_initial_video_state'].forEach(k => sessionStorage.removeItem(k));
+    ['sw_resume_token','sw_role','sw_code','sw_id','sw_name','sw_server','sw_initial_peers','sw_initial_stream_url','sw_initial_chat','sw_initial_video_state'].forEach(k => sessionStorage.removeItem(k));
   },
 };
 

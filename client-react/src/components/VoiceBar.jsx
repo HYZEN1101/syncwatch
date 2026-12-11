@@ -1,4 +1,4 @@
-export function VoiceBar({ micActive, muted, status, toggleMute, joinVoice, joining, leaveVoice }) {
+export function VoiceBar({ micActive, muted, status, toggleMute, joinVoice, joining, leaveVoice, voiceEnabled = true, hostMuted = false }) {
   const isOff   = !micActive;
   const isMuted = micActive && muted;
 
@@ -17,7 +17,7 @@ export function VoiceBar({ micActive, muted, status, toggleMute, joinVoice, join
     }}>
       <button
         onClick={isOff ? joinVoice : toggleMute}
-        disabled={joining}
+        disabled={joining || !voiceEnabled || (hostMuted && micActive)}
         title={isOff ? 'Join voice chat' : isMuted ? 'Unmute' : 'Mute'}
         style={{
           width:38, height:38, borderRadius:'50%', border:'none',
@@ -37,7 +37,7 @@ export function VoiceBar({ micActive, muted, status, toggleMute, joinVoice, join
         <div style={{ fontSize:10, fontWeight:800, letterSpacing:'0.07em', color:labelColor, textTransform:'uppercase' }}>
           {label}
         </div>
-        <div style={{ fontSize:11, color:'var(--color-outline)', marginTop:2 }}>{joining ? 'Requesting microphone…' : status}</div>
+        <div style={{ fontSize:11, color:'var(--color-outline)', marginTop:2 }}>{!voiceEnabled ? 'Voice disabled by host' : hostMuted ? 'Muted by host' : joining ? 'Requesting microphone…' : status}</div>
       </div>
       {micActive && <button type="button" onClick={leaveVoice} title="Disconnect voice and release microphone" style={{ marginLeft: 'auto', cursor: 'pointer', color: 'var(--color-error)' }}>Leave voice</button>}
     </div>

@@ -1,3 +1,4 @@
+import { ConnectionQuality } from './ConnectionQuality';
 import { session } from '../session';
 import { usePeers } from '../hooks/usePeers';
 
@@ -6,7 +7,7 @@ import { usePeers } from '../hooks/usePeers';
 // ELSE's voice status comes from usePeers() below, which tracks it from
 // server-relayed VOICE_STATE broadcasts; your own is already known
 // locally and doesn't need a round trip.
-export function PeerList({ ws, code, role, myId, initialPeers = [], myVoiceJoined = false, myVoiceMuted = false }) {
+export function PeerList({ ws, code, role, myId, initialPeers = [], myVoiceJoined = false, myVoiceMuted = false, moderate, latency, connected }) {
   // Single source of truth for who's in the room — previously this
   // component had its OWN separate, duplicated ROOM_JOINED/PEER_JOINED/
   // PEER_LEFT listeners running independently of usePeers.js (which,
@@ -52,7 +53,7 @@ export function PeerList({ ws, code, role, myId, initialPeers = [], myVoiceJoine
   const total = peers.length + 1;
 
   return (
-    <div id="tour-peer-list" style={{ padding:'14px 14px 12px', borderBottom:'1px solid rgba(222,191,194,0.2)', flexShrink:0 }}>
+    <div id="tour-peer-list" className="room-viewers" style={{ padding:'14px 14px 12px', borderBottom:'1px solid rgba(222,191,194,0.2)', flexShrink:0 }}>
       <div style={{ display:'flex', alignItems:'center', justifyContent:'space-between', marginBottom:12 }}>
         <h3 style={{ margin:0, fontSize:13, fontWeight:700, color:'var(--color-on-surface-variant)', display:'flex', alignItems:'center', gap:6, letterSpacing:'0.02em' }}>
           <span className="material-symbols-outlined" style={{ fontSize:16 }}>group</span>
@@ -71,6 +72,7 @@ export function PeerList({ ws, code, role, myId, initialPeers = [], myVoiceJoine
               {myName}
               <span style={{ color:'var(--color-secondary)', fontSize:11 }}>✦</span>
               <VoiceIndicator joined={myVoiceJoined} muted={myVoiceMuted} />
+              <ConnectionQuality latency={latency} connected={connected} compact />
             </div>
             {role==='host' && (
               <span style={{ fontSize:9, fontWeight:800, color:'var(--color-primary)', textTransform:'uppercase', letterSpacing:'0.08em' }}>Host</span>
@@ -84,7 +86,13 @@ export function PeerList({ ws, code, role, myId, initialPeers = [], myVoiceJoine
               <div style={{ fontSize:13, fontWeight:500, color:'var(--color-on-surface-variant)', display:'flex', alignItems:'center', gap:5, overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}>
                 <span style={{ overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}>{peer.displayName}</span>
                 <VoiceIndicator joined={peer.voiceJoined} muted={peer.voiceMuted} />
+                <ConnectionQuality latency={peer.latencyMs} compact />
               </div>
+              {role === 'host' && moderate && <div className="room-peer-controls">
+                <button className="room-control-button" onClick={() => moderate('mute', !peer.hostMuted, peer.id)}>{peer.hostMuted ? 'Allow unmute' : 'Mute'}</button>
+                <button className="room-control-button" onClick={() => { if (confirm('Transfer hosting to ' + peer.displayName + '?')) moderate('transfer', true, peer.id); }}>Make host</button>
+                <button className="room-control-button" onClick={() => { if (confirm('Remove ' + peer.displayName + ' from the room?')) moderate('kick', true, peer.id); }}>Kick</button>
+              </div>}
               {peer.role==='host' && (
                 <span style={{ fontSize:9, fontWeight:800, color:'var(--color-primary)', textTransform:'uppercase', letterSpacing:'0.08em' }}>Host</span>
               )}
