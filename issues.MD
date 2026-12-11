@@ -145,7 +145,11 @@ This backlog records reported behavior and requested improvements only. All item
 - [ ] **Polish · Easy difficulty**
 - **Acceptance:** Remove the visible Space / arrow / Shift+arrow seek text from the bottom control panel. Keep the actual shortcuts functional and available through help/tour if appropriate. Reclaim the space without disrupting layout.
 
-## Suggested implementation sequence (not started)
+## Implementation progress
+
+Phase 1: SW-01, SW-02 and SW-04 have initial implementations; SW-05 has profiling instrumentation and initial resource cleanup. All four remain open pending Windows multi-PC acceptance tests and controlled performance measurements. See [Phase 1 handoff](HANDOFF_PHASE_1_BACKLOG.md).
+
+## Suggested implementation sequence
 
 1. **Connectivity and playback blockers:** SW-01, SW-02, SW-04; establish performance baseline SW-05 in parallel with later work.
 2. **Fullscreen architecture:** SW-03 → SW-06 → SW-10, then SW-12 and SW-19. Verify SW-09/SW-17 with embedded content.

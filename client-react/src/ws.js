@@ -1,3 +1,13 @@
+// Accept copied HTTP(S) invites as well as WebSocket addresses.
+export function normalizeServerUrl(input) {
+  const url = new URL(input.trim());
+  if (url.protocol === 'https:') url.protocol = 'wss:';
+  if (url.protocol === 'http:') url.protocol = 'ws:';
+  if (!['ws:', 'wss:'].includes(url.protocol) || url.username || url.password || url.hash)
+    throw new Error('Enter a valid HTTP(S) or WS(S) server address.');
+  return url.href;
+}
+
 export class SyncWatchWS {
   constructor(url, autoConnect = true) {
     this._url = url;
@@ -38,6 +48,50 @@ export class SyncWatchWS {
       this._timer = setTimeout(() => this._connect(), 2000);
     };
     socket.onerror = () => {};
+  }
+
+  // Bind a lobby action to the address actually entered, not the previous socket.
+  // Never replay a create/join after an ambiguous disconnect.
+  requestRoom(address, message, timeoutMs = 15000) {
+    let target;
+    try { target = normalizeServerUrl(address); }
+    catch { return Promise.reject(new Error('Enter a valid HTTP(S) or WS(S) server address.')); }
+    if (this._roomRequest) return Promise.reject(new Error('A room request is already in progress.'));
+    let current;
+    try { current = normalizeServerUrl(this._url); } catch {}
+    if (current !== target || this.status === 'closed') this.reconnect(target);
+    return new Promise((resolve, reject) => {
+      let sent = false;
+      let done = false;
+      const finish = (error, reply) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        offStatus(); offCreated(); offJoined(); offError();
+        this._roomRequest = null;
+        if (error) reject(error); else resolve(reply);
+      };
+      const offCreated = this.on('ROOM_CREATED', msg => { if (sent) finish(null,msg); });
+      const offJoined = this.on('ROOM_JOINED', msg => { if (sent) finish(null,msg); });
+      const offError = this.on('ERROR', msg => { if (sent) finish(new Error(msg.reason || 'Room request failed.')); });
+      const sendWhenOpen = status => {
+        if (status === 'closed') {
+          finish(new Error(sent ? 'Connection lost during room request. Please try again.' : 'Could not reach that server. Check the tunnel address and host connection.'));
+        } else if (status === 'open' && !sent) {
+          sent = true;
+          try { this._ws.send(JSON.stringify(message)); }
+          catch { finish(new Error('Connection lost. Please try again.')); }
+        }
+      };
+      const offStatus = this.onStatus(sendWhenOpen, false);
+      const timer = setTimeout(() => {
+        finish(new Error(sent ? 'Server did not respond. Please try again.' : 'Connection timed out. Check the tunnel address and host connection.'));
+        // Retire the socket so a late success cannot change room state.
+        this.reconnect(target);
+      }, timeoutMs);
+      this._roomRequest = true;
+      sendWhenOpen(this.status);
+    });
   }
 
   _resetRoom() {

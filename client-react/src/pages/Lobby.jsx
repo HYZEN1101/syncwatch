@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
 import { session } from '../session';
+import { normalizeServerUrl } from '../ws';
 import { HelpTour } from '../components/HelpTour';
 import { ThemeSwitcher } from '../components/ThemeSwitcher';
 import { isWhimsyEnabled } from '../whimsy';
@@ -66,6 +67,8 @@ export function Lobby({ ws, onJoined }) {
   const [serverUrl,  setServerUrl]  = useState(ws._url);
   const [connStatus, setConnStatus] = useState(ws._status);
   const [error,      setError]      = useState('');
+  const [pending, setPending] = useState(false);
+  const pendingRef = useRef(false);
   const [shareUrl,   setShareUrl]   = useState(null);
   const [lanIP,      setLanIP]      = useState('');
   const [tunnelUrl,  setTunnelUrl]  = useState('');
@@ -103,92 +106,61 @@ export function Lobby({ ws, onJoined }) {
     }
   }, []);
 
-  // Room handlers
-  useEffect(() => {
-    const offC = ws.on('ROOM_CREATED', msg => {
-      session.set('sw_role','host'); session.set('sw_code',msg.code);
-      session.set('sw_resume_token', msg.resumeToken || ''); session.set('sw_id',msg.peerId); session.set('sw_name',name.trim());
-      session.set('sw_server',ws._url);
-      // On a rejoin-as-host (e.g. refresh), the server replays the
-      // room's current stream + recent chat — persist it the same way
-      // we do for watchers below, so Room.jsx can restore it on mount.
-      session.set('sw_initial_peers', JSON.stringify(msg.peers || []));
-      session.set('sw_initial_stream_url', msg.streamUrl || '');
-      session.set('sw_initial_chat', JSON.stringify(msg.chatHistory || []));
-      session.set('sw_initial_video_state', JSON.stringify(msg.lastVideoState || null));
-      ws._joinedOnThisConnection = true; // see explanation in ROOM_JOINED handler below
-      onJoined();
-    });
-    const offJ = ws.on('ROOM_JOINED', msg => {
-      session.set('sw_role','watcher'); session.set('sw_code',msg.code);
-      session.set('sw_resume_token', msg.resumeToken || ''); session.set('sw_id',msg.peerId); session.set('sw_name',name.trim());
-      session.set('sw_server',ws._url);
-      // CRITICAL: this is the ONLY place ROOM_JOINED ever genuinely fires.
-      // It's a one-time event — by the time Room.jsx mounts (after we
-      // navigate away from here), this exact message is gone forever and
-      // no listener registered there can ever receive it. We persist the
-      // peer snapshot, current stream URL, and recent chat here, in
-      // sessionStorage, so Room.jsx can read them synchronously on its
-      // very first render instead of racing to "catch" an event that has
-      // already happened. This is what lets a refreshed watcher
-      // automatically recover the movie and chat without the host doing
-      // anything.
-      session.set('sw_initial_peers', JSON.stringify(msg.peers || []));
-      session.set('sw_initial_stream_url', msg.streamUrl || '');
-      session.set('sw_initial_chat', JSON.stringify(msg.chatHistory || []));
-      session.set('sw_initial_video_state', JSON.stringify(msg.lastVideoState || null));
-      // Mark the WS INSTANCE itself (not sessionStorage) as having
-      // completed a real handshake on THIS connection. This is the key
-      // distinction from sessionStorage: a page refresh always creates a
-      // brand new `ws` object (App.jsx re-mounts from scratch), so this
-      // flag is naturally false again after a refresh — even though
-      // sessionStorage's sw_code/sw_id are still sitting there from
-      // before. Room.jsx uses ws._joinedOnThisConnection, NOT
-      // sessionStorage presence, to decide whether it needs to (re)join.
-      ws._joinedOnThisConnection = true;
-      onJoined();
-    });
-    const offE = ws.on('ERROR', msg => setError(msg.reason));
-    return () => { offC(); offJ(); offE(); };
-  }, [ws, name, onJoined]);
-
-  function handleReconnect() { ws.reconnect(serverUrl.trim()); setError(''); }
+  function handleReconnect() {
+    if (pendingRef.current) return;
+    try { ws.reconnect(normalizeServerUrl(serverUrl)); setError(''); }
+    catch { setError('Enter a valid HTTP(S) or WS(S) server address.'); }
+  }
   async function handleTunnel() {
-    if (!window.syncwatch) return;
-    setTunneling(true);
-    const info = await window.syncwatch.startTunnel();
-    setTunneling(false);
-    if (info && info.url) {
-      setTunnelInfo(info);
-      setTunnelUrl(info.url);
-      const wu = info.url.replace('https://','wss://').replace('http://','ws://');
-      setServerUrl(wu); ws.reconnect(wu);
-    }
+    if (!window.syncwatch || tunneling) return;
+    setTunneling(true); setError('');
+    try {
+      const info = await window.syncwatch.startTunnel();
+      if (!info?.url) { setError(info?.error || 'Could not start ngrok.'); return; }
+      setTunnelInfo(info); setTunnelUrl(info.url);
+      // Hosts connect locally, friends use the shared public link.
+      const local = normalizeServerUrl(window.location.origin);
+      setServerUrl(local); ws.reconnect(local);
+    } catch { setError('Could not start ngrok. Check Tunnel Settings and try again.'); }
+    finally { setTunneling(false); }
   }
   async function saveNgrokToken() {
     if (!window.syncwatch) return;
-    await window.syncwatch.setNgrokToken(ngrokToken.trim());
-    setNgrokTokenSaved(true);
-    setTimeout(() => setNgrokTokenSaved(false), 2000);
+    try {
+      const result = await window.syncwatch.setNgrokToken(ngrokToken.trim());
+      if (!result?.ok) { setError(result?.error || 'Could not save token.'); return; }
+      setError(''); setNgrokTokenSaved(true);
+      setTimeout(() => setNgrokTokenSaved(false), 2000);
+    } catch { setError('Could not save token.'); }
   }
-  function createRoom() {
-    if (!name.trim()) { setError('Enter your name first.'); return; }
-    if (connStatus !== 'open') { setError('Not connected — check server address and click ↺.'); return; }
-    setError('');
-    // Seeds the ROOM's starting Whimsy state from this device's own
-    // last-used preference (see useWhimsy.js's top comment) — once
-    // connected, the server becomes the single source of truth and this
-    // value is only ever read here, at creation time.
-    ws.send({ type:'CREATE_ROOM', displayName:name.trim(), whimsyEnabled: isWhimsyEnabled() });
+  async function submitRoom(join) {
+    if (pendingRef.current || tunneling) return;
+    const displayName = name.trim();
+    if (!displayName) { setError('Enter your name first.'); return; }
+    if (join && code.trim().length !== 6) { setError('Enter the six-character room code.'); return; }
+    pendingRef.current = true; setPending(true); setError('');
+    try {
+      const msg = await ws.requestRoom(serverUrl, join
+        ? { type:'JOIN_ROOM', code:code.trim().toUpperCase(), displayName }
+        : { type:'CREATE_ROOM', displayName, whimsyEnabled:isWhimsyEnabled() });
+      session.set('sw_role',msg.role || (msg.type === 'ROOM_CREATED' ? 'host' : 'watcher'));
+      session.set('sw_code',msg.code);
+      session.set('sw_resume_token',msg.resumeToken || '');
+      session.set('sw_id',msg.peerId); session.set('sw_name',displayName);
+      session.set('sw_server',ws._url);
+      session.set('sw_initial_peers',JSON.stringify(msg.peers || []));
+      session.set('sw_initial_stream_url',msg.streamUrl || '');
+      session.set('sw_initial_chat',JSON.stringify(msg.chatHistory || []));
+      session.set('sw_initial_video_state',JSON.stringify(msg.lastVideoState || null));
+      ws._joinedOnThisConnection = true;
+      onJoined();
+    } catch (err) { setError(err.message); }
+    finally { pendingRef.current = false; setPending(false); }
   }
-  function joinRoom() {
-    if (!name.trim()) { setError('Enter your name first.'); return; }
-    if (!code.trim()) { setError('Enter the room code.'); return; }
-    if (connStatus !== 'open') { setError('Not connected — check server address and click ↺.'); return; }
-    setError(''); ws.send({ type:'JOIN_ROOM', code:code.trim().toUpperCase(), displayName:name.trim() });
-  }
+  const createRoom = () => submitRoom(false);
+  const joinRoom = () => submitRoom(true);
 
-  const hostPart = serverUrl.replace(/^wss?:\/\//,'').split('/')[0];
+  const hostPart = ws._url.replace(/^wss?:\/\//,'').split('/')[0];
   const wssTunnel = tunnelUrl ? tunnelUrl.replace('https://','wss://').replace('http://','ws://') : '';
 
   return (
@@ -275,7 +247,7 @@ export function Lobby({ ws, onJoined }) {
                         </button>
                       </div>
                       <p style={{ margin:'6px 0 0', fontSize:9.5, color:'var(--color-outline)' }}>
-                        Takes effect next tunnel start. Without a token, falls back to localtunnel — works, but friends may need an extra step on their first connection.
+                        Save before activating the internet link. Only ngrok is supported. Restart the app before changing an active tunnel token.
                       </p>
                     </div>
                   )}
@@ -289,7 +261,7 @@ export function Lobby({ ws, onJoined }) {
                       <CopyBtn text={wssTunnel} />
                     </div>
                     <p style={{ margin:'6px 0 0', fontSize:10, color:'var(--color-on-surface-variant)' }}>
-                      via {tunnelInfo?.provider === 'ngrok' ? 'ngrok' : 'localtunnel'}
+                      via ngrok
                     </p>
                     {tunnelInfo?.warning && (
                       <p style={{ margin:'4px 0 0', fontSize:10, color:'#a15c00', background:'rgba(200,140,0,0.08)', padding:'6px 8px', borderRadius:6 }}>
@@ -297,7 +269,7 @@ export function Lobby({ ws, onJoined }) {
                       </p>
                     )}
                   </>
-                : <button onClick={handleTunnel} disabled={tunneling}
+                : <button onClick={handleTunnel} disabled={tunneling || pending}
                     style={{ padding:'8px 16px', background:'var(--color-secondary)', color:'#fff', border:'none', borderRadius:8, fontSize:12, fontWeight:700, cursor:tunneling?'not-allowed':'pointer', opacity:tunneling?0.6:1, transition:'all 0.2s', width:'100%' }}>
                     {tunneling ? '⏳ Starting tunnel…' : '▶ Activate internet link'}
                   </button>
@@ -342,11 +314,11 @@ export function Lobby({ ws, onJoined }) {
           {/* Server + reconnect */}
           <div style={{ display:'flex', flexDirection:'column', gap:5 }} id="tour-server-address">
             <div style={{ display:'flex', gap:6 }}>
-              <input className="sw-input" value={serverUrl} onChange={e=>setServerUrl(e.target.value)}
-                onKeyDown={e=>e.key==='Enter'&&handleReconnect()}
+              <input className="sw-input" value={serverUrl} disabled={pending} onChange={e=>setServerUrl(e.target.value)}
+                onKeyDown={e=>e.key==='Enter'&&(code.trim() ? joinRoom() : handleReconnect())}
                 placeholder="ws://localhost:3000"
                 style={{ flex:1, padding:'8px 12px', fontSize:12, borderRadius:9 }} />
-              <button onClick={handleReconnect} title="Reconnect"
+              <button onClick={handleReconnect} disabled={pending} title="Reconnect"
                 style={{ padding:'8px 14px', background:'rgba(167,46,74,0.09)', border:'1.5px solid rgba(167,46,74,0.2)', borderRadius:9, color:'var(--color-primary)', cursor:'pointer', fontWeight:800, fontSize:16, flexShrink:0, transition:'all 0.2s' }}
                 onMouseEnter={e=>e.currentTarget.style.background='rgba(167,46,74,0.16)'}
                 onMouseLeave={e=>e.currentTarget.style.background='rgba(167,46,74,0.09)'}
@@ -360,11 +332,11 @@ export function Lobby({ ws, onJoined }) {
             <label style={{ fontSize:13, fontWeight:700, color:'var(--color-on-surface-variant)', paddingLeft:2, display:'flex', alignItems:'center', gap:5 }}>
               <span className="material-symbols-outlined" style={{ fontSize:15 }}>person</span> Your name
             </label>
-            <input className="sw-input" value={name} onChange={e=>setName(e.target.value)}
-              placeholder="Enter your nickname" onKeyDown={e=>e.key==='Enter'&&createRoom()} />
+            <input className="sw-input" value={name} disabled={pending} onChange={e=>setName(e.target.value)}
+              placeholder="Enter your nickname" onKeyDown={e=>e.key==='Enter'&&(code.trim() ? joinRoom() : createRoom())} />
           </div>
 
-          <button className="btn-primary" onClick={createRoom} disabled={connStatus!=='open'} id="tour-create-btn">
+          <button className="btn-primary" onClick={createRoom} disabled={pending || tunneling} id="tour-create-btn">
             Create room <span style={{ fontSize:15 }}>✦</span>
           </button>
 
@@ -379,11 +351,11 @@ export function Lobby({ ws, onJoined }) {
               <label style={{ fontSize:13, fontWeight:700, color:'var(--color-on-surface-variant)', paddingLeft:2, display:'flex', alignItems:'center', gap:5 }}>
                 <span className="material-symbols-outlined" style={{ fontSize:15 }}>tag</span> Room code
               </label>
-              <input className="sw-input room-code-input" value={code}
+              <input className="sw-input room-code-input" value={code} disabled={pending}
                 onChange={e=>setCode(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g,''))}
                 placeholder="ABCDEF" maxLength={6} onKeyDown={e=>e.key==='Enter'&&joinRoom()} />
             </div>
-            <button className="btn-secondary" onClick={joinRoom} disabled={connStatus!=='open'} id="tour-join-btn">Join room</button>
+            <button className="btn-secondary" onClick={joinRoom} disabled={pending || tunneling} id="tour-join-btn">{pending ? 'Connecting / requesting…' : 'Join room'}</button>
           </div>
 
           {/* Error */}
@@ -432,7 +404,7 @@ const tourSteps = [
   {
     selector: '#tour-server-address',
     title: 'Which server you\'re on',
-    text: 'This is which SyncWatch server you\'re connected to — normally your own. Paste a friend\'s tunnel or LAN link here (then hit ↺) to join their room instead.',
+    text: 'This is which SyncWatch server you\'re connected to — normally your own. Paste a friend\'s tunnel or LAN link here then submit the room code to connect automatically.',
   },
   {
     selector: '#tour-name-field',

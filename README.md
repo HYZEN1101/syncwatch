@@ -70,9 +70,9 @@ npm run electron:pack  # output in dist/
 
 ## Internet tunnel notes
 
-- Uses [localtunnel](https://github.com/localtunnel/localtunnel) — **free, no account needed**.
+- Hosts use [ngrok](https://ngrok.com/) for internet rooms. Save the host authtoken in Tunnel Settings and activate the internet link. LocalTunnel fallback has been removed.
 - Tunnel is active as long as the host's SyncWatch window is open.
-- If localtunnel is slow or unreliable, alternatively set `NGROK_AUTHTOKEN=your_token` and run `npm start` in web mode for a more stable ngrok tunnel.
+- Share only the internet link and six-character room code, never the token. Members paste the link and code, then click Join or press Enter; no manual reconnect is required. LAN rooms still work without ngrok. Web mode supports `NGROK_AUTHTOKEN` on the server; Electron uses saved settings (or the environment token if not saved). Internet hosting requires a supported ngrok native package; use the 64-bit build.
 
 ---
 
@@ -88,7 +88,7 @@ release the microphone and disconnect all audio connections. All participants
 should run the same updated build; older builds use a different negotiation
 flow.
 
-The WebSocket connection (including an ngrok or localtunnel connection) only
+The WebSocket connection (including an ngrok connection) only
 carries signaling and room presence. Audio travels directly between peers via
 WebRTC when possible. Some mobile, corporate, CGNAT or restrictive home
 networks cannot establish a direct route. The signaling tunnel does **not**

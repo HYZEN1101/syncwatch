@@ -52,7 +52,8 @@
 const path = require('path');
 const fs = require('fs');
 const { WebContentsView, ipcMain, app } = require('electron');
-const { ElectronBlocker } = require('@ghostery/adblocker-electron');
+// Keep in sync with package.json build.appId (packagers may strip build metadata).
+const APP_ID = 'com.syncwatch.app';
 
 // ── The injected control script ─────────────────────────────────────────────
 //
@@ -88,7 +89,7 @@ function buildControlScript(action, seconds) {
       // shadow the video's own .play() so ANY call to it (ours or the
       // site's) is refused while we've told it to stay paused, and only
       // let a real play through when WE'RE the one asking.
-      if (!v.__syncwatchGuardInstalled) {
+      if (${actionLiteral} !== '__read__' && !v.__syncwatchGuardInstalled) {
         v.__syncwatchGuardInstalled = true;
         const __syncwatchOriginalPlay = v.play.bind(v);
         v.play = function (...args) {
@@ -308,6 +309,8 @@ async function setupAdBlocking(webContentsSession) {
 
   let blocker;
   try {
+    // Loading/parsing the filter engine is unnecessary in the lobby.
+    const { ElectronBlocker } = require('@ghostery/adblocker-electron');
     if (fs.existsSync(cachePath)) {
       blocker = ElectronBlocker.deserialize(fs.readFileSync(cachePath));
     } else {
@@ -342,29 +345,33 @@ function createPlaybackController(win) {
   let view = null;
   let bounds = { x:0, y:0, width:0, height:0 };
   let generation = 0;
+  let viewPartition = null;
   let installPending = null;
   function release() {
     generation++;
     const old = view;
     view = null;
+    viewPartition = null;
     if (!old) return;
     try { win.contentView.removeChildView(old); } catch {}
     if (!old.webContents.isDestroyed()) old.webContents.close();
   }
-  function ensureView() {
-    if (view) return view;
+  function ensureView(partition) {
+    if (view && viewPartition === partition) return view;
+    if (view) release();
     const created = new WebContentsView({
       webPreferences: { contextIsolation:true, nodeIntegration:false,
         nodeIntegrationInSubFrames:true, preload:path.join(__dirname,'playback-preload.js'),
-        partition:'persist:playback' },
+        partition },
     });
     view = created;
+    viewPartition = partition;
     const contents = created.webContents;
     contents.session.setPermissionRequestHandler((_contents, permission, callback) =>
       callback(!['media','display-capture'].includes(permission)));
     contents.session.setPermissionCheckHandler((_contents, permission) => permission !== 'media');
     contents.setWindowOpenHandler(() => ({ action:'deny' }));
-    if (!adBlockSetupStarted) {
+    if (partition === 'persist:playback' && !adBlockSetupStarted) {
       adBlockSetupStarted = true;
       setupAdBlocking(contents.session).catch(e => console.warn('[ad-block]', e.message));
     }
@@ -398,7 +405,14 @@ function createPlaybackController(win) {
   handle('playback:load-url', async url => {
     if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) return {ok:false,error:'invalid url'};
     generation++;
-    try { await ensureView().webContents.loadURL(url); return {ok:true}; }
+    try {
+      const options = playbackLoadOptions(url);
+      // Keep direct YouTube embeds separate from the generic site's ad-block
+      // session; do not interfere with YouTube's own player or ads.
+      const partition = options.httpReferrer ? 'persist:youtube-playback' : 'persist:playback';
+      await ensureView(partition).webContents.loadURL(url, options);
+      return {ok:true};
+    }
     catch(e) { return {ok:false,error:e.message}; }
   });
   handle('playback:command', async ({action,seconds} = {}) => {
@@ -418,4 +432,17 @@ function createPlaybackController(win) {
   return { get view() { return view; }, openDevTools: () => view?.webContents.openDevTools({mode:'detach'}) };
 }
 
-module.exports = { createPlaybackController };
+// YouTube requiring the embedding application's identity is distinct from
+// content restrictions. Provide the declared app ID only on exact HTTPS embed
+// destinations; don't send a fictitious site referrer to unrelated websites.
+function playbackLoadOptions(input) {
+  const url = new URL(input);
+  if (url.protocol === 'https:' &&
+      ['www.youtube.com','youtube.com','www.youtube-nocookie.com','youtube-nocookie.com'].includes(url.hostname) &&
+      /^\/embed\/[A-Za-z0-9_-]{11}$/.test(url.pathname) && !url.port && !url.username && !url.password) {
+    return { httpReferrer: { url: `https://${APP_ID}/`, policy:'strict-origin-when-cross-origin' } };
+  }
+  return {};
+}
+
+module.exports = { createPlaybackController, playbackLoadOptions };

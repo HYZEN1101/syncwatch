@@ -11,11 +11,12 @@ test('native playback is lazy, releases its renderer on leave, and rejects forei
   const views = [];
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sw-playback-'));
   class FakeView {
-    constructor() {
+    constructor(options) {
+      this.options = options;
       this.webContents = Object.assign(new EventEmitter(), {
         session: {setPermissionRequestHandler(){},setPermissionCheckHandler(){}},
         setWindowOpenHandler(){}, isDestroyed(){return !!this.closed;},
-        close(){this.closed=true;}, async loadURL(url){this.url=url;},
+        close(){this.closed=true;}, async loadURL(url,options){this.url=url;this.loadOptions=options;},
       });
       views.push(this);
     }
@@ -30,7 +31,7 @@ test('native playback is lazy, releases its renderer on leave, and rejects forei
   };
   let create;
   try { create = require('../electron/playback').createPlaybackController; }
-  finally { Module._load=original; }
+  catch (error) { Module._load=original; throw error; }
   const win = Object.assign(new EventEmitter(), {webContents:{},contentView:{addChildView(){},removeChildView(){}},isDestroyed:()=>false});
   const controller = create(win);
   const call = (name,...args)=>handlers.get('playback:'+name)({sender:win.webContents},...args);
@@ -49,10 +50,20 @@ test('native playback is lazy, releases its renderer on leave, and rejects forei
     assert.equal(controller.view,null);
     await call('load-url','https://example.com/new');
     assert.equal(views.length,2);
+    const youtube = 'https://www.youtube.com/embed/5kUo1dCzHOI?si=9Rw6ZFxe0XioF0jD';
+    await call('load-url',youtube);
+    assert.equal(views[1].webContents.closed,true);
+    assert.equal(views[2].options.webPreferences.partition,'persist:youtube-playback');
+    assert.equal(views[2].webContents.loadOptions.httpReferrer.url, 'https://' + require('../package.json').build.appId + '/');
+    await call('load-url','https://www.youtube.com.evil.example/embed/5kUo1dCzHOI');
+    assert.equal(views[2].webContents.closed,true);
+    assert.deepEqual(views[3].webContents.loadOptions,{});
+
   } finally {
     win.emit('closed');
     assert.equal(views.at(-1).webContents.closed,true);
     assert.equal(handlers.size,0);
+    Module._load=original;
     fs.rmSync(tmp,{recursive:true,force:true});
   }
 });

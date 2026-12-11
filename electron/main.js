@@ -8,7 +8,7 @@ const { autoUpdater } = require('electron-updater');
 
 const PORT = 3000;
 let mainWindow = null;
-let tunnelInst = null;
+const { createTunnelManager } = require('./tunnel');
 
 // ── LAN IP ─────────────────────────────────────────────────────────────────
 
@@ -22,17 +22,7 @@ function getLanIP() {
   return '127.0.0.1';
 }
 
-// ── Local config (currently just the ngrok authtoken) ──────────────────────
-//
-// A tiny JSON file in the app's userData folder — not localStorage/renderer
-// storage, since this is read by startTunnel() here in the main process.
-// The authtoken is a personal free-tier credential the HOST enters once;
-// nothing about it is needed by anyone who just connects to the resulting
-// tunnel URL (see chat history / HANDOFF notes for the reasoning on why
-// ngrok replaced localtunnel as the default: localtunnel shows visitors a
-// manual "confirm the host's IP" interstitial on first contact that a raw
-// WebSocket client can't click through, which made it structurally unable
-// to work for a friend's very first join).
+// Host token stays in userData; failed writes are reported, never silently accepted.
 function configPath() {
   return path.join(app.getPath('userData'), 'syncwatch-config.json');
 }
@@ -40,82 +30,42 @@ function loadConfig() {
   try { return JSON.parse(fs.readFileSync(configPath(), 'utf8')); }
   catch { return {}; }
 }
-function saveConfig(cfg) {
-  try { fs.writeFileSync(configPath(), JSON.stringify(cfg, null, 2)); }
-  catch (e) { console.warn('[config] failed to save:', e.message); }
-}
-
-// ── Internet tunnel ────────────────────────────────────────────────────────
-//
-// Tries ngrok first if the user has configured an authtoken (free account,
-// one-time setup — see Lobby.jsx's Tunnel Settings). Falls back to
-// localtunnel otherwise, since that needs zero signup at all — but with an
-// explicit warning attached, since it's known to fail for a friend's first
-// connection attempt (the interstitial issue above). tunnelInfo is cached
-// so repeated calls (or get-tunnel-url) don't spin up a second tunnel.
-let tunnelInfo = null; // { url, provider, warning? }
-
-async function startTunnel() {
-  if (tunnelInfo) return tunnelInfo;
-
-  const { ngrokAuthtoken } = loadConfig();
-  if (ngrokAuthtoken) {
-    try {
-      const ngrok = require('@ngrok/ngrok');
-      tunnelInst = await ngrok.forward({ addr: PORT, authtoken: ngrokAuthtoken });
-      const url = tunnelInst.url();
-      tunnelInfo = { url, provider: 'ngrok' };
-      console.log(`🌐  ngrok tunnel → ${url}\n`);
-      return tunnelInfo;
-    } catch (e) {
-      console.warn('[tunnel] ngrok failed, falling back to localtunnel:', e.message);
-      // Falls through to localtunnel below rather than giving up entirely —
-      // a bad/expired token shouldn't mean no tunnel at all.
-      //
-      // This same path is also what makes the app work at all on a 32-bit
-      // (ia32) Windows build (see package.json's electron:pack:ia32
-      // script): @ngrok/ngrok is a native Rust/N-API module and only ships
-      // prebuilt binaries for 64-bit platforms — no win32-ia32 variant
-      // exists to install at all. On ia32, require('@ngrok/ngrok') above
-      // (or the .forward() call) throws here every time, which this catch
-      // already handles exactly like any other ngrok failure — silently
-      // falling back to localtunnel. Nothing further to fix; this was
-      // already safe by construction, just worth knowing why ngrok never
-      // works on that build if it ever comes up again.
-    }
-  }
-
-  try {
-    const localtunnel = require('localtunnel');
-    tunnelInst = await localtunnel({ port: PORT });
-    const url  = tunnelInst.url;
-    tunnelInst.on('close', () => { tunnelInfo = null; tunnelInst = null; });
-    tunnelInst.on('error', () => { tunnelInfo = null; tunnelInst = null; });
-    tunnelInfo = {
-      url,
-      provider: 'localtunnel',
-      warning: 'localtunnel shows new visitors a manual "confirm the host IP" page that a friend\'s first connection attempt can\'t get through automatically. Add a free ngrok authtoken in Tunnel Settings for a link that works immediately instead.',
-    };
-    console.log(`🌐  localtunnel → ${url}\n`);
-    return tunnelInfo;
-  } catch (e) {
-    console.error('[tunnel] Failed to start (both ngrok and localtunnel unavailable):', e.message);
-    return null;
-  }
-}
-
-// ── IPC ────────────────────────────────────────────────────────────────────
-
-ipcMain.handle('get-lan-ip',     ()  => getLanIP());
-ipcMain.handle('get-tunnel-url', ()  => tunnelInfo);
-ipcMain.handle('start-tunnel',   ()  => startTunnel());
-ipcMain.handle('get-ngrok-token', () => loadConfig().ngrokAuthtoken || '');
-ipcMain.handle('set-ngrok-token', (_event, token) => {
-  const cfg = loadConfig();
-  cfg.ngrokAuthtoken = (token || '').trim();
-  saveConfig(cfg);
-  return true;
+const tunnel = createTunnelManager({
+  loadToken: () => loadConfig().ngrokAuthtoken ?? process.env.NGROK_AUTHTOKEN ?? '',
+  forward: options => require('@ngrok/ngrok').forward(options),
+  port: PORT,
 });
+function trustedIPC(event) {
+  return event.sender === mainWindow?.webContents && event.senderFrame === event.sender.mainFrame &&
+    event.senderFrame?.url.startsWith(`http://localhost:${PORT}/`);
+}
+function localHandle(channel, fn) {
+  ipcMain.handle(channel, (event, ...args) => {
+    if (!trustedIPC(event)) throw new Error('Unauthorized IPC');
+    return fn(...args);
+  });
+}
+localHandle('get-lan-ip', () => getLanIP());
+localHandle('get-tunnel-url', () => tunnel.info);
+localHandle('start-tunnel', () => tunnel.start());
+localHandle('get-ngrok-token', () => loadConfig().ngrokAuthtoken || '');
+localHandle('set-ngrok-token', token => {
+  if (typeof token !== 'string') return {ok:false,error:'Invalid token.'};
+  if (tunnel.busy) return {ok:false,error:'Restart SyncWatch before changing the active tunnel token.'};
+  try {
+    const cfg = { ...loadConfig(), ngrokAuthtoken:token.trim() };
+    fs.writeFileSync(configPath(), JSON.stringify(cfg, null, 2), {mode:0o600});
+    return {ok:true};
+  } catch { return {ok:false,error:'Could not save the ngrok token. Check application data permissions.'}; }
+});
+localHandle('get-performance-metrics', () => ({
+  timestamp: new Date().toISOString(),
+  processes: app.getAppMetrics().map(({pid,type,cpu,memory}) => ({
+    pid,type,cpuPercent:cpu.percentCPUUsage,
+    workingSetKiB:memory?.workingSetSize ?? null,
+    privateKiB:memory?.privateBytes ?? null,
+  })),
+}));
 
 // ── Embedded server ────────────────────────────────────────────────────────
 
@@ -130,7 +80,7 @@ function startServer() {
 function waitForServer(retries = 30) {
   return new Promise((resolve, reject) => {
     function attempt(n) {
-      http.get(`http://localhost:${PORT}`, () => resolve())
+      http.get(`http://localhost:${PORT}`, response => { response.resume(); resolve(); })
         .on('error', () => {
           if (n <= 0) reject(new Error('Server did not start — port 3000 may be in use.'));
           else setTimeout(() => attempt(n - 1), 200);
@@ -255,6 +205,7 @@ app.whenReady().then(async () => {
   // right below it. Removing it entirely rather than trying to re-theme a
   // native OS menu bar (which isn't meaningfully stylable anyway).
   Menu.setApplicationMenu(null);
+  if (process.platform === 'win32') app.setAppUserModelId('com.syncwatch.app');
 
   // Ngrok's free tier shows a browser-warning interstitial to new visitors.
   // The documented bypass is a request header (ngrok-skip-browser-warning),
@@ -319,10 +270,10 @@ app.whenReady().then(async () => {
 app.on('window-all-closed', () => {
   globalShortcut.unregisterAll();
   // Close tunnel cleanly
-  if (tunnelInst) { try { tunnelInst.close(); } catch {} }
+  void tunnel.close();
   if (process.platform !== 'darwin') app.quit();
 });
 
 app.on('before-quit', () => {
-  if (tunnelInst) { try { tunnelInst.close(); } catch {} }
+  void tunnel.close();
 });

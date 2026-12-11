@@ -363,7 +363,7 @@ async function start() {
   console.log(`    bound to port ${PORT}.\n`);
 
   const token = process.env.NGROK_AUTHTOKEN;
-  if (token) {
+  if (token && !process.versions.electron) {
     try {
       const ngrok    = require('@ngrok/ngrok');
       const listener = await ngrok.forward({ addr: PORT, authtoken: token });
@@ -372,7 +372,7 @@ async function start() {
       publicConfig   = { publicUrl: pub, wsUrl };
       console.log(`🌐  ngrok tunnel → ${pub}\n`);
     } catch (err) {
-      console.warn('⚠️   ngrok failed:', err.message);
+      console.warn('⚠️   ngrok failed. Check the token and network.');
     }
   }
 }

@@ -1,6 +1,7 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('syncwatch', {
+  getPerformanceMetrics: () => ipcRenderer.invoke('get-performance-metrics'),
   getLanIP:     () => ipcRenderer.invoke('get-lan-ip'),
   getTunnelUrl: () => ipcRenderer.invoke('get-tunnel-url'),
   startTunnel:  () => ipcRenderer.invoke('start-tunnel'),
